@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -27,19 +28,30 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 from ro_tts_train import CheckpointStore, GracefulStop, capture_rng, check_identity, restore_rng
 
 
+_SAFE_SCALARS = (bool, int, float, complex, bytes, type(None))
+
+
 def _plain(obj: Any) -> Any:
-    """Convert to types that ``torch.load(weights_only=True)`` accepts."""
+    """Convert to types that ``torch.load(weights_only=True)`` accepts.
+
+    Tensors, primitives and containers are kept. Anything else (e.g. the ``functools.partial``
+    optimizer in Matcha's hyper-parameters, which resuming doesn't use) is stored as its repr.
+    """
     if isinstance(obj, (DictConfig, ListConfig)):
         return _plain(OmegaConf.to_container(obj, resolve=True))
+    if isinstance(obj, torch.Tensor) or isinstance(obj, (torch.dtype, torch.device)):
+        return obj
+    if isinstance(obj, str):
+        return str(obj)  # also turns str subclasses such as TorchVersion into plain str
+    if isinstance(obj, _SAFE_SCALARS):
+        return obj
     if isinstance(obj, dict):
-        return {k: _plain(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return type(obj)(_plain(v) for v in obj) if isinstance(obj, list) else tuple(_plain(v) for v in obj)
-    if isinstance(obj, Path):
-        return str(obj)
-    if isinstance(obj, str) and type(obj) is not str:  # e.g. torch's TorchVersion
-        return str(obj)
-    return obj
+        return type(obj)((k, _plain(v)) for k, v in obj.items()) if type(obj) in (dict, OrderedDict) else \
+            {k: _plain(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        items = [_plain(v) for v in obj]
+        return items if isinstance(obj, (list, set)) else tuple(items)
+    return repr(obj)
 
 
 class StoreCheckpointIO(CheckpointIO):
