@@ -5,9 +5,8 @@
   ``weights_only=True`` loading. OmegaConf containers are converted to plain types first.
 - ``ResumeCallback`` saves every ``save_every_n_steps`` optimizer steps and on SIGTERM/SIGINT.
   It records the number of batches actually *consumed* in the epoch (the sampler and workers
-  run ahead of the loop), every RNG state and the run identity. Validation, including the
-  sanity check and Matcha's epoch-end synthesis, can't move the training RNG: the RNG state is
-  snapshotted when validation starts and restored at the next training batch.
+  run ahead of the loop), every RNG state and the run identity, and reseeds all RNGs from
+  (seed, global step) at the start of each training step.
 - ``latest_checkpoint`` returns the newest verified checkpoint path for ``trainer.fit``.
 """
 
@@ -15,17 +14,19 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from lightning.pytorch import Callback
 from lightning.pytorch.plugins.io import CheckpointIO
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from ro_tts_train import CheckpointStore, GracefulStop, capture_rng, check_identity, restore_rng
+from ro_tts_train import CheckpointStore, GracefulStop, capture_rng, check_identity
 
 
 _SAFE_SCALARS = (bool, int, float, complex, bytes, type(None))
@@ -76,8 +77,18 @@ class StoreCheckpointIO(CheckpointIO):
 
 
 class ResumeCallback(Callback):
-    def __init__(self, save_every_n_steps: int = 5000, stop_after_step: int = 0, metrics_file: str | None = None):
+    """Periodic/SIGTERM saves with the consumed-batch position; per-step RNG reseeding.
+
+    Every training step starts by reseeding Python, NumPy and torch (CPU and CUDA) from
+    ``(seed, global_step)``. A step's randomness is then a function of the step alone, so
+    validation, the sanity check, epoch-end hooks or a restart can't shift it. The full RNG state
+    is still stored in each checkpoint for the record.
+    """
+
+    def __init__(self, save_every_n_steps: int = 5000, seed: int = 0, stop_after_step: int = 0,
+                 metrics_file: str | None = None):
         self.save_every = save_every_n_steps
+        self.seed = seed
         self.stop_after = stop_after_step
         self.metrics_file = metrics_file
         self.identity: dict | None = None
@@ -85,11 +96,9 @@ class ResumeCallback(Callback):
         self._epoch: int | None = None
         self._consumed = 0
         self._resume_pos: dict | None = None
-        self._pending_rng: dict | None = None
 
-    # --- state -----------------------------------------------------------------------------
     def on_save_checkpoint(self, trainer, pl_module, checkpoint) -> None:
-        checkpoint["ro_tts"] = {"rng": capture_rng(), "identity": self.identity,
+        checkpoint["ro_tts"] = {"rng": capture_rng(), "identity": self.identity, "seed": self.seed,
                                 "sampler": {"epoch": trainer.current_epoch, "consumed": self._consumed}}
 
     def on_load_checkpoint(self, trainer, pl_module, checkpoint) -> None:
@@ -97,21 +106,15 @@ class ResumeCallback(Callback):
         if self.identity is not None:
             check_identity(state["identity"], self.identity)
         self._resume_pos = state["sampler"]
-        self._pending_rng = state["rng"]
         # read by TextMelDataModule.train_dataloader(), which Lightning calls after this hook
         trainer.datamodule.train_sampler_position = dict(state["sampler"])
 
-    # --- RNG isolation of validation --------------------------------------------------------
-    def on_sanity_check_start(self, trainer, pl_module) -> None:
-        if self._pending_rng is None:
-            self._pending_rng = capture_rng()
-
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx) -> None:
-        if self._pending_rng is not None:
-            restore_rng(self._pending_rng)
-            self._pending_rng = None
+        s = (self.seed * 1_000_003 + trainer.global_step) % (2**63)
+        random.seed(s)
+        np.random.seed(s % (2**32))
+        torch.manual_seed(s)  # also seeds every CUDA device
 
-    # --- progress, saving and stopping ------------------------------------------------------
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx) -> None:
         epoch = trainer.current_epoch
         if epoch != self._epoch:
@@ -132,10 +135,6 @@ class ResumeCallback(Callback):
             trainer.save_checkpoint(f"step-{step}.ckpt")
         if self.stop.requested:
             trainer.should_stop = True
-
-    def on_validation_epoch_start(self, trainer, pl_module) -> None:
-        if self._pending_rng is None:
-            self._pending_rng = capture_rng()
 
 
 def write_status(run_dir: str, **fields) -> None:
