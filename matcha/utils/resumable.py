@@ -96,6 +96,7 @@ class ResumeCallback(Callback):
         self._epoch: int | None = None
         self._consumed = 0
         self._resume_pos: dict | None = None
+        self._save_at_epoch_end = False
 
     def on_save_checkpoint(self, trainer, pl_module, checkpoint) -> None:
         checkpoint["ro_tts"] = {"rng": capture_rng(), "identity": self.identity, "seed": self.seed,
@@ -108,14 +109,7 @@ class ResumeCallback(Callback):
             check_identity(state["identity"], self.identity)
         pos = dict(state["sampler"])
         if pos["consumed"] >= pos.get("batches_per_epoch", float("inf")):
-            # Saved on the epoch's last batch. Lightning restores that as "next epoch, all batches
-            # already done" and would run the next epoch empty. Start the next epoch from batch 0
-            # instead; the loops are restored from this same dict after callbacks, so reset the
-            # epoch loop's current batch counters here.
-            pos = {"epoch": pos["epoch"] + 1, "consumed": 0}
-            progress = checkpoint["loops"]["fit_loop"]["epoch_loop.batch_progress"]
-            progress["current"] = {k: 0 for k in progress["current"]}
-            progress["is_last_batch"] = False
+            pos = {"epoch": pos["epoch"] + 1, "consumed": 0}  # saved at epoch end: start the next epoch
         self._resume_pos = pos
         # read by TextMelDataModule.train_dataloader(), which Lightning calls after this hook
         trainer.datamodule.train_sampler_position = {"epoch": pos["epoch"], "consumed": pos["consumed"]}
@@ -143,9 +137,20 @@ class ResumeCallback(Callback):
             self.stop.requested = True
         last = trainer.max_steps > 0 and step >= trainer.max_steps
         if step % self.save_every == 0 or self.stop.requested or last:
-            trainer.save_checkpoint(f"step-{step}.ckpt")
+            if self._consumed >= trainer.num_training_batches and not last:
+                # Lightning restores a save made on an epoch's last batch as "next epoch, all
+                # batches done" and runs that epoch empty. Save once the epoch has closed instead,
+                # the point Lightning's own ModelCheckpoint uses.
+                self._save_at_epoch_end = True
+            else:
+                trainer.save_checkpoint(f"step-{step}.ckpt")
         if self.stop.requested:
             trainer.should_stop = True
+
+    def on_train_epoch_end(self, trainer, pl_module) -> None:
+        if self._save_at_epoch_end:
+            self._save_at_epoch_end = False
+            trainer.save_checkpoint(f"step-{trainer.global_step}.ckpt")
 
 
 def write_status(run_dir: str, **fields) -> None:
