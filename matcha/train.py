@@ -57,7 +57,11 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         # utterance lengths). Compiling `forward` rather than the module keeps state_dict keys unchanged,
         # so compiled and eager checkpoints are interchangeable. MAS (Cython) stays outside the graphs.
         import torch  # pylint: disable=import-outside-toplevel
+        import torch._inductor.config as inductor_config  # pylint: disable=import-outside-toplevel
 
+        # PyTorch 2.6 Inductor emits a fractional index (e.g. 1/57) into Triton when it splits a
+        # reduction over a dynamic length (decoder GroupNorm), which fails to compile on this stack.
+        inductor_config.split_reductions = False
         model.encoder.forward = torch.compile(model.encoder.forward, dynamic=True)
         model.decoder.estimator.forward = torch.compile(model.decoder.estimator.forward, dynamic=True)
         log.info("torch.compile enabled for encoder and decoder estimator")
