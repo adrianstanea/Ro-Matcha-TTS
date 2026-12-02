@@ -36,6 +36,13 @@ engine: # ro_tts_train.EngineConfig
   clip_groups:
     "": 5.0 # Lightning gradient_clip_val=5.0, algorithm "norm": one global norm over all parameters
   num_workers: ${data.num_workers}
+  reseed_every_step: true # as Lightning's ResumeCallback: reseed from (seed, step) before each step
+  drop_last: true
+  keep_checkpoints: 2
+  compile_targets: [] # set compile=true instead (encoder + decoder.estimator)
+  compile_dynamic: true
+  compile_backend: inductor
+  stop_after_step: 0 # test hook: stop as if SIGTERM arrived after this step
   experiment: ${round}-matcha
   run_name: matcha-${run_label}-seed${seed}
 
