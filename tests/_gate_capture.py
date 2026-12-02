@@ -31,8 +31,24 @@ class Recorder:
     def attach(self, model: torch.nn.Module, optimizer: torch.optim.Optimizer) -> None:
         for name, p in model.named_parameters():
             p.register_post_accumulate_grad_hook(self._on_grad(name))
-        optimizer.register_step_pre_hook(lambda *_: self._snapshot("step_grads", model, grads=True))
-        optimizer.register_step_post_hook(lambda *_: self._snapshot("params_after", model))
+        # Wrap step rather than using step pre-hooks: Lightning's fp32 path passes the training closure
+        # (forward, backward, clipping) *into* optimizer.step, so a pre-hook would fire before the
+        # gradients exist. Running the closure first, as Adam.step itself does, observes both paths
+        # at the point where Adam reads the gradients.
+        original = optimizer.step
+
+        def step(*args, **kwargs):
+            closure = kwargs.pop("closure", args[0] if args else None)
+            loss = None
+            if closure is not None:
+                with torch.enable_grad():
+                    loss = closure()
+            self._snapshot("step_grads", model, grads=True)
+            original()
+            self._snapshot("params_after", model)
+            return loss
+
+        optimizer.step = step
 
     def begin(self, scale: float | None) -> None:
         self.steps.append({"scale": scale, "backward_grads": {}})
