@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import hydra
@@ -58,8 +59,31 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     log.info("Instantiating loggers...")
     logger: List[Logger] = utils.instantiate_loggers(cfg.get("logger"))
 
+    plugins, ckpt_path = [], cfg.get("ckpt_path")
+    resume_dir = cfg.get("resume_dir")
+    if resume_dir:
+        # Round 1-3 exact resume (docs/ROUND1.md in the dissertation repo, ADR 0013)
+        from omegaconf import OmegaConf  # pylint: disable=import-outside-toplevel
+        from ro_tts_train import run_identity  # pylint: disable=import-outside-toplevel
+
+        from matcha.utils.resumable import ResumeCallback, StoreCheckpointIO, write_status
+
+        io = StoreCheckpointIO(f"{resume_dir}/checkpoints", run_uid=f"matcha-{cfg.run_name}-seed{cfg.seed}")
+        plugins.append(io)
+        identity_cfg = OmegaConf.to_container(
+            OmegaConf.create({"model": cfg.model, "data": cfg.data, "seed": cfg.seed,
+                              "max_steps": cfg.trainer.max_steps, "precision": cfg.trainer.precision}),
+            resolve=True)
+        identity = run_identity(identity_cfg, str(Path(__file__).resolve().parents[1]), cfg.data.train_filelist_path)
+        for cb in callbacks:
+            if isinstance(cb, ResumeCallback):
+                cb.identity = identity
+        ckpt_path = io.latest_checkpoint() or ckpt_path
+        log.info(f"Resume dir {resume_dir}; starting from {ckpt_path or 'scratch'}")
+        write_status(resume_dir, state="running", ckpt=ckpt_path)
+
     log.info(f"Instantiating trainer <{cfg.trainer._target_}>")  # pylint: disable=protected-access
-    trainer: Trainer = hydra.utils.instantiate(cfg.trainer, callbacks=callbacks, logger=logger)
+    trainer: Trainer = hydra.utils.instantiate(cfg.trainer, callbacks=callbacks, logger=logger, plugins=plugins)
 
     object_dict = {
         "cfg": cfg,
@@ -76,7 +100,11 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
 
     if cfg.get("train"):
         log.info("Starting training!")
-        trainer.fit(model=model, datamodule=datamodule, ckpt_path=cfg.get("ckpt_path"))
+        trainer.fit(model=model, datamodule=datamodule, ckpt_path=ckpt_path)
+        if resume_dir:
+            stopped = any(getattr(cb, "stop", None) and cb.stop.requested for cb in callbacks)
+            write_status(resume_dir, state="stopped" if stopped else "finished", step=trainer.global_step)
+            plugins[0].teardown()
 
     train_metrics = trainer.callback_metrics
 

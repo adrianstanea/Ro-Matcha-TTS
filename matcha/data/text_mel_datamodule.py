@@ -95,6 +95,24 @@ class TextMelDataModule(LightningDataModule):
         )
 
     def train_dataloader(self):
+        if self.trainset.manifest:
+            # Round 1-3: order depends only on (seed, epoch) and can resume mid-epoch; worker seeds
+            # come from a private generator so iterator creation never moves the global RNG.
+            from ro_tts_train import ResumableBatchSampler  # pylint: disable=import-outside-toplevel
+
+            self.train_sampler = ResumableBatchSampler(len(self.trainset), self.hparams.batch_size,
+                                                       seed=self.hparams.seed or 0, drop_last=True)
+            pos = getattr(self, "train_sampler_position", None)
+            if pos:
+                self.train_sampler.resume_at(pos["epoch"], pos["consumed"])
+            return DataLoader(
+                dataset=self.trainset,
+                batch_sampler=self.train_sampler,
+                num_workers=self.hparams.num_workers,
+                pin_memory=self.hparams.pin_memory,
+                collate_fn=TextMelBatchCollate(self.hparams.n_spks),
+                generator=torch.Generator().manual_seed(self.hparams.seed or 0),
+            )
         return DataLoader(
             dataset=self.trainset,
             batch_size=self.hparams.batch_size,
