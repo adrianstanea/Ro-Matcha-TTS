@@ -104,7 +104,6 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         if resume_dir:
             stopped = any(getattr(cb, "stop", None) and cb.stop.requested for cb in callbacks)
             write_status(resume_dir, state="stopped" if stopped else "finished", step=trainer.global_step)
-            plugins[0].teardown()
 
     train_metrics = trainer.callback_metrics
 
