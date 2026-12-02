@@ -334,6 +334,7 @@ class TextEncoder(nn.Module):
         n_vocab,
         n_spks=1,
         spk_emb_dim=128,
+        n_stress=0,
     ):
         super().__init__()
         self.encoder_type = encoder_type
@@ -345,6 +346,14 @@ class TextEncoder(nn.Module):
 
         self.emb = torch.nn.Embedding(n_vocab, self.n_channels)
         torch.nn.init.normal_(self.emb.weight, 0.0, self.n_channels**-0.5)
+
+        # Round 2 (S2): factorised lexical stress (0 none, 1 primary, 2 secondary), added to the
+        # phoneme embedding. Zero-initialised, so with n_stress > 0 the model starts identical to
+        # the baseline; n_stress = 0 (Round 1) creates no parameters at all.
+        self.stress_emb = None
+        if n_stress > 0:
+            self.stress_emb = torch.nn.Embedding(n_stress, self.n_channels)
+            torch.nn.init.zeros_(self.stress_emb.weight)
 
         if encoder_params.prenet:
             self.prenet = ConvReluNorm(
@@ -375,7 +384,7 @@ class TextEncoder(nn.Module):
             duration_predictor_params.p_dropout,
         )
 
-    def forward(self, x, x_lengths, spks=None):
+    def forward(self, x, x_lengths, spks=None, stress=None):
         """Run forward pass to the transformer based encoder and duration predictor
 
         Args:
@@ -394,7 +403,10 @@ class TextEncoder(nn.Module):
             x_mask (torch.Tensor): mask for the text input
                 shape: (batch_size, 1, max_text_length)
         """
-        x = self.emb(x) * math.sqrt(self.n_channels)
+        x = self.emb(x)
+        if self.stress_emb is not None and stress is not None:
+            x = x + self.stress_emb(stress)
+        x = x * math.sqrt(self.n_channels)
         x = torch.transpose(x, 1, -1)
         x_mask = torch.unsqueeze(sequence_mask(x_lengths, x.size(2)), 1).to(x.dtype)
 

@@ -1,10 +1,11 @@
+import json
 import random
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import numpy as np
 import torch
-import torchaudio as ta
+import soundfile as sf
 from lightning import LightningDataModule
 from torch.utils.data.dataloader import DataLoader
 
@@ -42,6 +43,7 @@ class TextMelDataModule(LightningDataModule):
         data_statistics,
         seed,
         load_durations,
+        stress_mode=None,
     ):
         super().__init__()
 
@@ -72,6 +74,7 @@ class TextMelDataModule(LightningDataModule):
             self.hparams.data_statistics,
             self.hparams.seed,
             self.hparams.load_durations,
+            stress_mode=self.hparams.stress_mode,
         )
         self.validset = TextMelDataset(  # pylint: disable=attribute-defined-outside-init
             self.hparams.valid_filelist_path,
@@ -88,6 +91,7 @@ class TextMelDataModule(LightningDataModule):
             self.hparams.data_statistics,
             self.hparams.seed,
             self.hparams.load_durations,
+            stress_mode=self.hparams.stress_mode,
         )
 
     def train_dataloader(self):
@@ -142,8 +146,21 @@ class TextMelDataset(torch.utils.data.Dataset):
         data_parameters=None,
         seed=None,
         load_durations=False,
+        stress_mode=None,
     ):
-        self.filepaths_and_text = parse_filelist(filelist_path)
+        # Round 1-3: a `.jsonl` manifest (packages/ro_tts_data) carries frozen phonemes from the shared
+        # frontend (packages/ro_tts_frontend); `stress_mode` is none | factorised | marks. Legacy
+        # `path|text` filelists keep the original cleaner path.
+        self.manifest = str(filelist_path).endswith(".jsonl")
+        if self.manifest:
+            if n_spks > 1:
+                raise ValueError("manifest datasets are single-speaker (eigen-voice) for now")
+            with open(filelist_path, encoding="utf-8") as fh:
+                self.filepaths_and_text = [json.loads(line) for line in fh if line.strip()]
+            self.stress_mode = stress_mode or "none"
+        else:
+            self.filepaths_and_text = parse_filelist(filelist_path)
+            self.stress_mode = None
         self.n_spks = n_spks
         self.cleaners = cleaners
         self.add_blank = add_blank
@@ -164,6 +181,21 @@ class TextMelDataset(torch.utils.data.Dataset):
         random.shuffle(self.filepaths_and_text)
 
     def get_datapoint(self, filepath_and_text):
+        if self.manifest:
+            from ro_tts_frontend import encode  # pylint: disable=import-outside-toplevel
+
+            row = filepath_and_text
+            enc = encode(row["phonemes"], row["text"], stress_mode=self.stress_mode, add_blank=self.add_blank, blank_id=0)
+            text = torch.IntTensor(enc.tokens)
+            return {
+                "x": text,
+                "y": self.get_mel(row["audio"]),
+                "spk": None,
+                "filepath": row["audio"],
+                "x_text": enc.phonemes,
+                "durations": self.get_durations(row["audio"], text) if self.load_durations else None,
+                "stress": torch.LongTensor(enc.stress),
+            }
         if self.n_spks > 1:
             filepath, spk, text = (
                 filepath_and_text[0],
@@ -199,7 +231,10 @@ class TextMelDataset(torch.utils.data.Dataset):
         return durs
 
     def get_mel(self, filepath):
-        audio, sr = ta.load(filepath)
+        # soundfile instead of torchaudio.load: same float32, channels-first output, and the NGC
+        # PyTorch image has no torchaudio build matching its torch.
+        audio, sr = sf.read(filepath, dtype="float32", always_2d=True)
+        audio = torch.from_numpy(audio.T.copy())
         assert sr == self.sample_rate
         mel = mel_spectrogram(
             audio,
@@ -244,6 +279,8 @@ class TextMelBatchCollate:
         y = torch.zeros((B, n_feats, y_max_length), dtype=torch.float32)
         x = torch.zeros((B, x_max_length), dtype=torch.long)
         durations = torch.zeros((B, x_max_length), dtype=torch.long)
+        has_stress = batch[0].get("stress") is not None
+        stress = torch.zeros((B, x_max_length), dtype=torch.long) if has_stress else None
 
         y_lengths, x_lengths = [], []
         spks = []
@@ -257,6 +294,8 @@ class TextMelBatchCollate:
             spks.append(item["spk"])
             filepaths.append(item["filepath"])
             x_texts.append(item["x_text"])
+            if has_stress:
+                stress[i, : item["stress"].shape[-1]] = item["stress"]
             if item["durations"] is not None:
                 durations[i, : item["durations"].shape[-1]] = item["durations"]
 
@@ -273,4 +312,5 @@ class TextMelBatchCollate:
             "filepaths": filepaths,
             "x_texts": x_texts,
             "durations": durations if not torch.eq(durations, 0).all() else None,
+            "stress": stress,
         }

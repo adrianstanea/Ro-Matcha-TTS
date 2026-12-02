@@ -1,0 +1,14 @@
+# @package _global_
+# Round 2, arm S2: factorised stress embedding. Same tokens and alignment as round1; only the per-phoneme stress id (0/1/2) is added to the phoneme embedding.
+#   python matcha/train.py experiment=round2_s2 seed=<s>
+defaults:
+  - override /data: swara_round1.yaml
+
+tags: ["swara1", "round2", "s2"]
+run_name: round2-s2
+data:
+  stress_mode: factorised
+model:
+  n_stress: 3
+trainer:
+  max_steps: 1125000 # arXiv:2603.24116: 1.125M iterations, batch 16

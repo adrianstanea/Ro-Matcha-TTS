@@ -1,0 +1,13 @@
+# Round 1-3 data: frozen SWARA 1.0 split built by packages/ro_tts_data (see docs/ROUND1.md
+# in the dissertation repo). Manifests hold transcripts, so they live on QNAP only and are
+# mounted at /store inside the bogdan-* containers. Audio paths inside them are /data/swara1/...
+defaults:
+  - swara
+  - _self_
+
+name: swara1-round1
+train_filelist_path: /store/manifests/swara1-round1-76c18fa/train.jsonl
+valid_filelist_path: /store/manifests/swara1-round1-76c18fa/val.jsonl
+batch_size: 16
+num_workers: 8
+stress_mode: none # none (Round 1) | factorised (Round 2, S2) | marks (arXiv:2603.24116 setup)

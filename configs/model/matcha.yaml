@@ -14,3 +14,4 @@ data_statistics: ${data.data_statistics}
 out_size: null # Must be divisible by 4
 prior_loss: true
 use_precomputed_durations: ${data.load_durations}
+n_stress: 0 # Round 2 S2 sets 3 (none/primary/secondary); 0 adds no parameters

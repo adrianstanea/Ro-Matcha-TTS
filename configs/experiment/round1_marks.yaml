@@ -1,0 +1,14 @@
+# @package _global_
+# Reference arm: stress marks kept as tokens, as in arXiv:2603.24116.
+#   python matcha/train.py experiment=round1_marks seed=<s>
+defaults:
+  - override /data: swara_round1.yaml
+
+tags: ["swara1", "round1", "marks"]
+run_name: round1-marks
+data:
+  stress_mode: marks
+model:
+  n_stress: 0
+trainer:
+  max_steps: 1125000 # arXiv:2603.24116: 1.125M iterations, batch 16

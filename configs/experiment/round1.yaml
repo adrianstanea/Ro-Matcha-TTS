@@ -1,0 +1,14 @@
+# @package _global_
+# Round 1 baseline: eigen-voice Matcha-TTS on the frozen SWARA 1.0 split, stress marks removed.
+#   python matcha/train.py experiment=round1 seed=<s>
+defaults:
+  - override /data: swara_round1.yaml
+
+tags: ["swara1", "round1", "baseline"]
+run_name: round1-baseline
+data:
+  stress_mode: none
+model:
+  n_stress: 0
+trainer:
+  max_steps: 1125000 # arXiv:2603.24116: 1.125M iterations, batch 16
