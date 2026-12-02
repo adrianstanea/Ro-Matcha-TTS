@@ -52,6 +52,15 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
 
     log.info(f"Instantiating model <{cfg.model._target_}>")  # pylint: disable=protected-access
     model: LightningModule = hydra.utils.instantiate(cfg.model)
+    if cfg.get("compile"):
+        # Opt-in torch.compile of the encoder and decoder network forwards (dynamic shapes for variable
+        # utterance lengths). Compiling `forward` rather than the module keeps state_dict keys unchanged,
+        # so compiled and eager checkpoints are interchangeable. MAS (Cython) stays outside the graphs.
+        import torch  # pylint: disable=import-outside-toplevel
+
+        model.encoder.forward = torch.compile(model.encoder.forward, dynamic=True)
+        model.decoder.estimator.forward = torch.compile(model.decoder.estimator.forward, dynamic=True)
+        log.info("torch.compile enabled for encoder and decoder estimator")
 
     log.info("Instantiating callbacks...")
     callbacks: List[Callback] = utils.instantiate_callbacks(cfg.get("callbacks"))
