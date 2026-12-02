@@ -66,10 +66,10 @@ def _rows(root):
     return [{k: v for k, v in r.items() if k not in VOLATILE} for r in rows]
 
 
-def _final(root):
+def _final(root, step=STEPS):
     ckpts = _dir(root) / "checkpoints"
     last = json.loads((ckpts / "manifest.json").read_text())["generations"][-1]
-    assert last["step"] == STEPS
+    assert last["step"] == step
     return torch.load(ckpts / last["file"], weights_only=True)
 
 
@@ -170,7 +170,7 @@ def test_adaptation_starts_from_base_weights(manifest, tmp_path):
     adapt = tmp_path / "adapt"
     extra = ["adapt=bas_10", f"init_from={_dir(base)}", "export_steps=[2,4]"]
     _run(manifest, adapt, *extra, experiment="round1", steps=4, val_every=2)
-    final = _final_at(adapt, 4)
+    final = _final(adapt, 4)
     # Adam restarted at 0, not at the base's 8 (a GradScaler-skipped fp16 step doesn't count)
     assert 1 <= final["optimizer"]["state"][0]["step"].item() <= 4
     exports = sorted((_dir(adapt) / "exports").glob("step-*.pt"))
@@ -184,13 +184,6 @@ def test_adaptation_starts_from_base_weights(manifest, tmp_path):
     assert res.returncode != 0 and "is stopped, not finished" in res.stderr
     res = _run(manifest, tmp_path / "bad", *extra, experiment="round2_s2", steps=4, val_every=2, check=False)
     assert res.returncode != 0 and "stress_emb" in res.stderr
-
-
-def _final_at(root, step):
-    ckpts = _dir(root) / "checkpoints"
-    last = json.loads((ckpts / "manifest.json").read_text())["generations"][-1]
-    assert last["step"] == step
-    return torch.load(ckpts / last["file"], weights_only=True)
 
 
 def test_init_weights_are_the_base_checkpoint(manifest, tmp_path):

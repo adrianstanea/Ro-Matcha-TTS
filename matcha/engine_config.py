@@ -164,11 +164,10 @@ class MatchaRunConfig(_Strict):
             raise ValueError("set compile=true instead of engine.compile_targets")
         if (self.adaptation is None) != (self.init_from is None):
             raise ValueError("adaptation runs (adapt=...) need init_from, and init_from needs an adapt config")
-        if self.export_steps:
-            # steps beyond max_steps are allowed (short smoke runs simply don't reach them)
-            bad = [s for s in self.export_steps if not e.validation_every or s % e.validation_every]
-            if bad:
-                raise ValueError(f"export_steps {bad} aren't multiples of engine.validation_every={e.validation_every}")
+        # steps beyond max_steps are allowed (short smoke runs simply don't reach them)
+        bad = [s for s in self.export_steps if not e.validation_every or s % e.validation_every]
+        if bad:
+            raise ValueError(f"export_steps {bad} aren't multiples of engine.validation_every={e.validation_every}")
         return self
 
     def engine_config(self) -> EngineConfig:

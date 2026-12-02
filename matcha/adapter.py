@@ -18,7 +18,6 @@ generations.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,21 +25,14 @@ from typing import Any
 
 import hydra
 import torch
-from ro_tts_train import TrainAdapter
+from ro_tts_train import TrainAdapter, read_status
+from ro_tts_train.identity import file_sha256
 
 from matcha.engine_config import MatchaRunConfig
 
 
-def file_sha256(path: str | os.PathLike) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def resolve_init(init_from: str) -> Path:
-    """A checkpoint file, or a *finished* engine run dir whose final checkpoint is used.
+def resolve_init(init_from: str) -> tuple[Path, str]:
+    """(file, sha256) of a checkpoint file, or of a *finished* engine run dir's final checkpoint.
 
     A run that is still training (or was stopped) is refused: its newest checkpoint moves and rotates.
     """
@@ -49,8 +41,7 @@ def resolve_init(init_from: str) -> Path:
     if path.is_dir():
         if not manifest.exists():
             raise FileNotFoundError(f"{path} is neither a checkpoint file nor a run dir with {manifest.name}")
-        status = path / "status.json"
-        state = json.loads(status.read_text())["state"] if status.exists() else "unknown"
+        state = read_status(path).state if (path / "status.json").exists() else "unknown"
         if state != "finished":
             raise ValueError(f"base run {path} is {state}, not finished; pass a checkpoint file to use it anyway")
         generations = json.loads(manifest.read_text())["generations"]
@@ -60,7 +51,8 @@ def resolve_init(init_from: str) -> Path:
         path = manifest.parent / gen["file"]
         if file_sha256(path) != gen["sha256"]:
             raise ValueError(f"{path} fails its manifest checksum")
-    return path
+        return path, gen["sha256"]
+    return path, file_sha256(path)
 
 
 def load_init_weights(model: torch.nn.Module, path: Path) -> None:
@@ -91,12 +83,13 @@ def _publish(path: Path, obj: Any) -> None:
 class MatchaAdapter(TrainAdapter):
     def __init__(self, cfg: MatchaRunConfig, val_dataset=None, collate_fn=None) -> None:
         self.cfg = cfg
-        self.init_path = resolve_init(cfg.init_from) if cfg.init_from else None
+        self.init_path, self.init_sha256 = resolve_init(cfg.init_from) if cfg.init_from else (None, None)
         for stale in (Path(cfg.engine.run_dir) / "exports").glob(".*.tmp-*"):
             stale.unlink()  # left by a crash mid-export; never a finished export
         self.val_loader = None
         if val_dataset is not None:
-            self.val_loader = torch.utils.data.DataLoader(  # as TextMelDataModule.val_dataloader
+            # as TextMelDataModule.val_dataloader, but in-process: a few batches don't pay for worker startup
+            self.val_loader = torch.utils.data.DataLoader(
                 val_dataset,
                 batch_size=cfg.data.batch_size,
                 shuffle=False,
@@ -135,11 +128,11 @@ class MatchaAdapter(TrainAdapter):
         # restores the training RNG afterwards.
         torch.manual_seed(self.cfg.seed)
         device = next(model.parameters()).device
-        sums: dict[str, float] = {}
+        sums: dict[str, Any] = {}
         for batch in self.val_loader:
             losses = model.get_losses(send_to_device(batch, device))
             losses["loss"] = sum(losses.values())
             for k, v in losses.items():
-                sums[k] = sums.get(k, 0.0) + float(v)
+                sums[k] = sums.get(k, 0) + v.detach()  # stays on the device: no sync per batch
         n = len(self.val_loader)
-        return {k: v / n for k, v in sums.items()} if n else None
+        return {k: float(v) / n for k, v in sums.items()} if n else None

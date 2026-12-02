@@ -18,7 +18,7 @@ import hydra
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from matcha.adapter import MatchaAdapter, file_sha256
+from matcha.adapter import MatchaAdapter
 from matcha.engine_config import MatchaRunConfig
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +47,7 @@ def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = Matcha
     datamodule.setup()
     collate = TextMelBatchCollate(cfg.data.n_spks)
     adapter = adapter_cls(cfg, val_dataset=datamodule.validset, collate_fn=collate)
-    init_sha256 = file_sha256(adapter.init_path) if adapter.init_path else None
+    init_sha256 = adapter.init_sha256
     identity = run_identity(cfg.identity_config(init_sha256), str(ROOT), cfg.data.train_filelist_path)
     tags = {
         "model": "matcha",

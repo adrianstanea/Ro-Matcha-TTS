@@ -1,0 +1,15 @@
+# @package _global_
+# Shared by every adaptation set (arXiv:2603.24116 section 3.4). Starts from a base checkpoint: weights only,
+# fresh optimizer. Exports at 120, 400, 1,000 and 4,000 steps cover both readings of the paper (docs/ROUND1.md 1).
+#   python -m matcha.train_engine experiment=<base arm> adapt=<set> init_from=<finished base run dir or file> seed=<s>
+init_from: ???
+run_label: ${run_name}-adapt-${adaptation}
+export_steps: [120, 400, 1000, 4000]
+data:
+  train_filelist_path: /store/manifests/swara1-round1-f30751f/adapt_${adaptation}.jsonl
+engine:
+  max_steps: 4000
+  save_every: 1000
+  log_every: 10
+  validation_every: 40 # divides every export step; validation losses are computed at each call
+  experiment: adapt-matcha
