@@ -44,7 +44,10 @@ class TextMelDataModule(LightningDataModule):
         seed,
         load_durations,
         stress_mode=None,
+        speaker_map=None,
     ):
+        """``speaker_map`` (R1-spk, manifests only): speaker -> id (``matcha.speakers.SpeakerMap.index``),
+        passed by the engine path at instantiation, not set in the Hydra data config."""
         super().__init__()
 
         # this line allows to access init params with 'self.hparams' attribute
@@ -75,6 +78,7 @@ class TextMelDataModule(LightningDataModule):
             self.hparams.seed,
             self.hparams.load_durations,
             stress_mode=self.hparams.stress_mode,
+            speaker_ids=self.hparams.speaker_map,
         )
         self.validset = TextMelDataset(  # pylint: disable=attribute-defined-outside-init
             self.hparams.valid_filelist_path,
@@ -92,6 +96,7 @@ class TextMelDataModule(LightningDataModule):
             self.hparams.seed,
             self.hparams.load_durations,
             stress_mode=self.hparams.stress_mode,
+            speaker_ids=self.hparams.speaker_map,
         )
 
     def train_dataloader(self):
@@ -165,21 +170,28 @@ class TextMelDataset(torch.utils.data.Dataset):
         seed=None,
         load_durations=False,
         stress_mode=None,
+        speaker_ids=None,
     ):
         # Round 1-3: a `.jsonl` manifest (packages/ro_tts_data) carries frozen phonemes from the shared
         # frontend (packages/ro_tts_frontend); `stress_mode` is none | factorised | marks. Legacy
         # `path|text` filelists keep the original cleaner path.
+        # R1-spk: with n_spks > 1 a manifest's `speaker` column is mapped through `speaker_ids`
+        # (speaker -> id, matcha.speakers.SpeakerMap.index); an unknown speaker is refused here.
         self.manifest = str(filelist_path).endswith(".jsonl")
         if self.manifest:
-            if n_spks > 1:
-                raise ValueError("manifest datasets are single-speaker (eigen-voice) for now")
+            if (n_spks > 1) != (speaker_ids is not None):
+                raise ValueError(f"manifest datasets need speaker ids exactly when n_spks > 1 (n_spks={n_spks})")
             with open(filelist_path, encoding="utf-8") as fh:
                 self.filepaths_and_text = [json.loads(line) for line in fh if line.strip()]
             self.stress_mode = stress_mode or "none"
+            unknown = {row["speaker"] for row in self.filepaths_and_text} - (speaker_ids or {}).keys()
+            if speaker_ids is not None and unknown:
+                raise ValueError(f"{len(unknown)} speaker(s) of {filelist_path} are not in the speaker map")
         else:
             self.filepaths_and_text = parse_filelist(filelist_path)
             self.stress_mode = None
         self.n_spks = n_spks
+        self.speaker_ids = speaker_ids
         self.cleaners = cleaners
         self.add_blank = add_blank
         self.n_fft = n_fft
@@ -208,7 +220,7 @@ class TextMelDataset(torch.utils.data.Dataset):
             return {
                 "x": text,
                 "y": self.get_mel(row["audio"]),
-                "spk": None,
+                "spk": self.speaker_ids[row["speaker"]] if self.speaker_ids is not None else None,
                 "filepath": row["audio"],
                 "x_text": enc.phonemes,
                 "durations": self.get_durations(row["audio"], text) if self.load_durations else None,

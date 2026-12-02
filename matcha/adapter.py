@@ -11,6 +11,11 @@ Lightning path computed (porting gate: tests/test_engine_port.py):
 - gradient clipping, fp16 AMP and its GradScaler, data order and per-step reseeding are the engine's
   (``clip_groups {"": 5.0}`` = Lightning's ``gradient_clip_val=5.0`` global norm).
 
+R1-spk (``n_spks > 1``, ADR 0019 D2): Matcha's own ``spks = self.spk_emb(spks)`` path, unchanged. An
+adaptation appends one embedding row, the mean of the base's trained rows, for the adaptation speaker
+(research/collab/orch-a/10, "Adaptation protocol"); the speaker map is in the adapter state of every
+checkpoint and in every export.
+
 Validation is losses only (no synthesis). The same hook writes the weights-only exports that adaptation
 runs keep at fixed steps (``export_steps``), because the engine's checkpoint store keeps only the newest
 generations.
@@ -29,6 +34,7 @@ from ro_tts_train import TrainAdapter, read_status
 from ro_tts_train.identity import file_sha256
 
 from matcha.engine_config import MatchaRunConfig
+from matcha.speakers import SpeakerMap
 
 
 def resolve_init(init_from: str) -> tuple[Path, str]:
@@ -55,12 +61,25 @@ def resolve_init(init_from: str) -> tuple[Path, str]:
     return path, file_sha256(path)
 
 
-def load_init_weights(model: torch.nn.Module, path: Path) -> None:
-    """Weights only, from an engine checkpoint (``model``), a Lightning one (``state_dict``) or an export."""
+def base_speaker_map(path: Path) -> SpeakerMap | None:
+    """The speaker map a base recorded: an engine checkpoint (adapter state) or an export; None if none."""
+    state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    found = state.get("speaker_map") or (state.get("adapter") or {}).get("speaker_map")
+    return SpeakerMap.model_validate(found) if found else None
+
+
+def load_init_weights(model: torch.nn.Module, path: Path, speakers: SpeakerMap | None = None) -> None:
+    """Weights only, from an engine checkpoint (``model``), a Lightning one (``state_dict``) or an export.
+    With an adaptation speaker, the base's speaker embedding gets the mean of its trained rows appended."""
     state = torch.load(path, map_location="cpu", weights_only=True)
     weights = next((state[k] for k in ("model", "state_dict") if k in state), None)
     if weights is None:
         raise KeyError(f"{path} has no 'model' or 'state_dict' entry")
+    if speakers is not None and speakers.adapt_speaker is not None:
+        rows = weights["spk_emb.weight"]
+        if rows.shape[0] != len(speakers.speakers):
+            raise ValueError(f"base speaker embedding has {rows.shape[0]} rows, its map {len(speakers.speakers)}")
+        weights = weights | {"spk_emb.weight": torch.cat([rows, rows.mean(0, keepdim=True)])}
     model.load_state_dict(weights)  # strict: a base from another arm (e.g. n_stress) must fail
 
 
@@ -81,8 +100,10 @@ def _publish(path: Path, obj: Any) -> None:
 
 
 class MatchaAdapter(TrainAdapter):
-    def __init__(self, cfg: MatchaRunConfig, val_dataset=None, collate_fn=None) -> None:
-        self.cfg = cfg
+    def __init__(self, cfg: MatchaRunConfig, val_dataset=None, collate_fn=None, speakers: SpeakerMap | None = None):
+        if (speakers is None) != (cfg.model.n_spks == 1):
+            raise ValueError(f"n_spks={cfg.model.n_spks} needs {'no ' if cfg.model.n_spks == 1 else 'a '}speaker map")
+        self.cfg, self.speakers = cfg, speakers
         self.init_path, self.init_sha256 = resolve_init(cfg.init_from) if cfg.init_from else (None, None)
         for stale in (Path(cfg.engine.run_dir) / "exports").glob(".*.tmp-*"):
             stale.unlink()  # left by a crash mid-export; never a finished export
@@ -99,9 +120,12 @@ class MatchaAdapter(TrainAdapter):
             )
 
     def build_model(self) -> torch.nn.Module:
-        model = hydra.utils.instantiate(self.cfg.model.model_dump(by_alias=True))
+        model_cfg = self.cfg.model.model_dump(by_alias=True)
+        if self.speakers is not None:  # one embedding row per id (17 when adapting: the mean row)
+            model_cfg["n_spks"] = self.speakers.n_rows
+        model = hydra.utils.instantiate(model_cfg)
         if self.init_path is not None:
-            load_init_weights(model, self.init_path)
+            load_init_weights(model, self.init_path, self.speakers)
         return model
 
     def configure_optimizer(self, model: torch.nn.Module) -> torch.optim.Optimizer:
@@ -109,6 +133,14 @@ class MatchaAdapter(TrainAdapter):
         if "lr_scheduler" in out:
             raise NotImplementedError("Matcha's Lightning schedulers aren't ported to the engine path")
         return out["optimizer"]
+
+    def state_dict(self) -> dict:
+        """The speaker map, in every checkpoint (empty for the arms without speaker ids)."""
+        return self.speakers.state() if self.speakers else {}
+
+    def load_state_dict(self, state: dict) -> None:
+        if state != self.state_dict():
+            raise RuntimeError("speaker map changed since the checkpoint")
 
     def training_step(self, model: torch.nn.Module, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
         losses = model.get_losses(batch)
@@ -118,7 +150,8 @@ class MatchaAdapter(TrainAdapter):
         if step in self.cfg.export_steps:
             weights = {k: v.detach().cpu() for k, v in model.state_dict().items()}
             _publish(
-                Path(self.cfg.engine.run_dir) / "exports" / f"step-{step:09d}.pt", {"model": weights, "step": step}
+                Path(self.cfg.engine.run_dir) / "exports" / f"step-{step:09d}.pt",
+                {"model": weights, "step": step} | self.state_dict(),
             )
         if self.val_loader is None:
             return None

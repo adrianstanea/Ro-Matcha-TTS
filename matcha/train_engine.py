@@ -18,8 +18,9 @@ import hydra
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from matcha.adapter import MatchaAdapter
-from matcha.engine_config import MatchaRunConfig
+from matcha.adapter import MatchaAdapter, base_speaker_map, resolve_init
+from matcha.engine_config import SPEAKER_ARMS, MatchaRunConfig
+from matcha.speakers import SpeakerMap, manifest_speakers
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,6 +29,43 @@ def load_config(cfg: DictConfig) -> MatchaRunConfig:
     container = OmegaConf.to_container(cfg, resolve=True)
     container.pop("hydra", None)  # present only with return_hydra_config
     return MatchaRunConfig.model_validate(container)
+
+
+def speaker_map(cfg: MatchaRunConfig) -> SpeakerMap | None:
+    """R1-spk: the frozen speaker map, checked against n_spks and the validation speakers. A base run builds
+    it from its training manifest; an adaptation keeps its base's map and appends its one speaker (the mean
+    row). A base is refused when it doesn't match the arm: a speaker arm needs a base with a speaker map, the
+    other arms refuse one. None for the arms without speaker ids."""
+    base_map = None
+    if cfg.init_from is not None:
+        base_map = base_speaker_map(resolve_init(cfg.init_from)[0])
+        if (base_map is not None) != (cfg.arm in SPEAKER_ARMS):
+            what = "has a speaker map (a speaker-id base)" if base_map else "has no speaker map"
+            raise ValueError(f"init_from {cfg.init_from} {what}: not a base for arm {cfg.arm}")
+        if base_map is not None and base_map.adapt_speaker is not None:
+            raise ValueError(f"init_from {cfg.init_from} is an adaptation of {base_map.adapt_speaker!r}, not a base")
+    if cfg.model.n_spks == 1:
+        return None
+    train = manifest_speakers(cfg.data.train_filelist_path)
+    adapt = None
+    if base_map is not None:
+        if len(set(train)) != 1:
+            raise ValueError(f"an adaptation set must hold one speaker, {cfg.data.train_filelist_path} has {len(set(train))}")
+        train, adapt = base_map.speakers, train[0]
+    return SpeakerMap.build(
+        train,
+        n_spks=cfg.model.n_spks,
+        val_speakers=manifest_speakers(cfg.data.valid_filelist_path),
+        adapt_speaker=adapt,
+    )
+
+
+def build_datamodule(cfg: MatchaRunConfig, speakers: SpeakerMap | None):
+    datamodule = hydra.utils.instantiate(
+        cfg.data.model_dump(by_alias=True), speaker_map=speakers.index if speakers else None
+    )
+    datamodule.setup()
+    return datamodule
 
 
 def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = MatchaAdapter):
@@ -43,12 +81,15 @@ def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = Matcha
         # dynamic length (decoder GroupNorm), which fails to compile on this stack (docs/ROUND1.md 8).
         inductor_config.split_reductions = False
 
-    datamodule = hydra.utils.instantiate(cfg.data.model_dump(by_alias=True))
-    datamodule.setup()
+    speakers = speaker_map(cfg)
+    datamodule = build_datamodule(cfg, speakers)
     collate = TextMelBatchCollate(cfg.data.n_spks)
-    adapter = adapter_cls(cfg, val_dataset=datamodule.validset, collate_fn=collate)
+    adapter = adapter_cls(cfg, val_dataset=datamodule.validset, collate_fn=collate, speakers=speakers)
     init_sha256 = adapter.init_sha256
-    identity = run_identity(cfg.identity_config(init_sha256), str(ROOT), cfg.data.train_filelist_path)
+    speaker_state = speakers.state() if speakers else None
+    identity = run_identity(
+        cfg.identity_config(init_sha256, speaker_state), str(ROOT), cfg.data.train_filelist_path
+    )
     tags = {
         "model": "matcha",
         "arm": cfg.arm,
@@ -67,7 +108,7 @@ def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = Matcha
         "trainer": "ro_tts_train.engine",
         "tags": ",".join(cfg.tags),
     }
-    params = cfg.model_dump(mode="json", by_alias=True)
+    params = cfg.model_dump(mode="json", by_alias=True) | (speaker_state or {})
     return Engine(
         cfg.engine_config(), adapter, datamodule.trainset, collate, identity=identity, params=params, tags=tags
     )

@@ -19,6 +19,8 @@ Manifest = Annotated[str, Field(pattern=r"\.jsonl$", description="frozen JSONL m
 
 # torch.compile targets: the network forwards, as in the verified Lightning option (MAS stays eager).
 COMPILE_TARGETS = ("encoder", "decoder.estimator")
+# Arms that condition on speaker ids (n_spks > 1): R1-spk, ADR 0019 D2, research/collab/orch-a/10.
+SPEAKER_ARMS = frozenset({"round1_spk"})
 
 
 class _Strict(BaseModel):
@@ -42,7 +44,7 @@ class DataConfig(_Strict):
     pin_memory: bool
     cleaners: list[Name]
     add_blank: bool
-    n_spks: Literal[1] = Field(description="manifest datasets are single-speaker (eigen-voice)")
+    n_spks: PosInt = Field(description="1: no speaker input (eigen-voice); > 1: speaker ids (matcha/speakers.py)")
     n_fft: PosInt
     n_feats: PosInt
     sample_rate: PosInt
@@ -112,7 +114,7 @@ class ModelConfig(_Strict):
 
     target: Literal["matcha.models.matcha_tts.MatchaTTS"] = Field(alias="_target_")
     n_vocab: PosInt
-    n_spks: Literal[1]
+    n_spks: PosInt
     spk_emb_dim: PosInt
     n_feats: PosInt
     data_statistics: MelStats
@@ -154,10 +156,14 @@ class MatchaRunConfig(_Strict):
             "model.n_feats vs data.n_feats": (m.n_feats, d.n_feats),
             "model.data_statistics vs data.data_statistics": (m.data_statistics, d.data_statistics),
             "model.use_precomputed_durations vs data.load_durations": (m.use_precomputed_durations, d.load_durations),
+            "model.n_spks vs data.n_spks vs encoder_params.n_spks": (m.n_spks, d.n_spks, m.encoder.encoder_params.n_spks),
+            "model.spk_emb_dim vs encoder_params.spk_emb_dim": (m.spk_emb_dim, m.encoder.encoder_params.spk_emb_dim),
         }
         for what, values in same.items():
             if len(set(map(repr, values))) != 1:
                 raise ValueError(f"{what} disagree: {values}")
+        if (m.n_spks > 1) != (self.arm in SPEAKER_ARMS):
+            raise ValueError(f"arm {self.arm} needs n_spks {'> 1' if self.arm in SPEAKER_ARMS else '= 1'}, got {m.n_spks}")
         if (m.n_stress == 3) != (d.stress_mode == "factorised"):
             raise ValueError(f"model.n_stress={m.n_stress} doesn't match data.stress_mode={d.stress_mode}")
         if e.compile_targets:
@@ -176,9 +182,10 @@ class MatchaRunConfig(_Strict):
             return self.engine
         return EngineConfig.model_validate(self.engine.model_dump() | {"compile_targets": COMPILE_TARGETS})
 
-    def identity_config(self, init_sha256: str | None) -> dict:
-        """What shapes the trajectory besides the engine settings (hashed into the run identity)."""
-        return {
+    def identity_config(self, init_sha256: str | None, speaker_state: dict | None = None) -> dict:
+        """What shapes the trajectory besides the engine settings (hashed into the run identity).
+        ``speaker_state`` (speaker arms): the speaker map and its sha256, so another map is another run."""
+        return (speaker_state or {}) | {
             "model": self.model.model_dump(mode="json", by_alias=True),
             "data": self.data.model_dump(mode="json", by_alias=True),
             "seed": self.seed,
