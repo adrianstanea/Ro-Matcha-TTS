@@ -99,15 +99,26 @@ class ResumeCallback(Callback):
 
     def on_save_checkpoint(self, trainer, pl_module, checkpoint) -> None:
         checkpoint["ro_tts"] = {"rng": capture_rng(), "identity": self.identity, "seed": self.seed,
-                                "sampler": {"epoch": trainer.current_epoch, "consumed": self._consumed}}
+                                "sampler": {"epoch": trainer.current_epoch, "consumed": self._consumed,
+                                            "batches_per_epoch": int(trainer.num_training_batches)}}
 
     def on_load_checkpoint(self, trainer, pl_module, checkpoint) -> None:
         state = checkpoint["ro_tts"]
         if self.identity is not None:
             check_identity(state["identity"], self.identity)
-        self._resume_pos = state["sampler"]
+        pos = dict(state["sampler"])
+        if pos["consumed"] >= pos.get("batches_per_epoch", float("inf")):
+            # Saved on the epoch's last batch. Lightning restores that as "next epoch, all batches
+            # already done" and would run the next epoch empty. Start the next epoch from batch 0
+            # instead; the loops are restored from this same dict after callbacks, so reset the
+            # epoch loop's current batch counters here.
+            pos = {"epoch": pos["epoch"] + 1, "consumed": 0}
+            progress = checkpoint["loops"]["fit_loop"]["epoch_loop.batch_progress"]
+            progress["current"] = {k: 0 for k in progress["current"]}
+            progress["is_last_batch"] = False
+        self._resume_pos = pos
         # read by TextMelDataModule.train_dataloader(), which Lightning calls after this hook
-        trainer.datamodule.train_sampler_position = dict(state["sampler"])
+        trainer.datamodule.train_sampler_position = {"epoch": pos["epoch"], "consumed": pos["consumed"]}
 
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx) -> None:
         s = (self.seed * 1_000_003 + trainer.global_step) % (2**63)
