@@ -63,7 +63,7 @@ def _cpu_state(model: torch.nn.Module) -> dict:
 
 
 class GateCallback(Callback):
-    """Lightning side: injected with ``+callbacks.gate._target_=tests._gate_capture.GateCallback``."""
+    """Lightning side: injected with ``+callbacks.gate._target_=_gate_capture.GateCallback`` (tests/ on PYTHONPATH)."""
 
     def __init__(self, out: str, init_state: str) -> None:
         self.out, self.init_state, self.rec = out, init_state, Recorder()

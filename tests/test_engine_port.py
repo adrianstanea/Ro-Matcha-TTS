@@ -52,7 +52,7 @@ def manifest(tmp_path_factory):
 
 
 def _env():
-    env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
+    env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), str(ROOT / "tests"), os.environ.get("PYTHONPATH", "")])}
     env.pop("MLFLOW_TRACKING_URI", None)
     return env
 
@@ -80,7 +80,7 @@ def _lightning(arm, device, manifest, init, out, tmp):
             f"data.train_filelist_path={manifest}", f"data.valid_filelist_path={manifest}",
             "data.batch_size=2", "data.num_workers=2", f"trainer.max_steps={STEPS}", "trainer.devices=1", *hw,
             "callbacks.rich_progress_bar=null", f"resume_dir={tmp / 'lightning'}", f"paths.log_dir={tmp / 'logs'}",
-            "+callbacks.gate._target_=tests._gate_capture.GateCallback",
+            "+callbacks.gate._target_=_gate_capture.GateCallback",
             f"+callbacks.gate.out={out}", f"+callbacks.gate.init_state={init}",
         ]
     )  # fmt: skip
