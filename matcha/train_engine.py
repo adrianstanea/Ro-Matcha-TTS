@@ -1,7 +1,8 @@
 """Train Matcha-TTS on the shared accelerate engine (ADR 0017). Every Round arm trains through here.
 
     python -m matcha.train_engine experiment=round1 seed=1
-    python -m matcha.train_engine experiment=round1 adapt=bas_10 init_from=/store/runs/matcha/round1-baseline/seed-1 seed=1
+    python -m matcha.train_engine experiment=round1 adapt=bas_10 \
+        init_from=/store/runs/matcha/round1-baseline/seed-1 seed=1
 
 Hydra composes ``configs/train_engine.yaml``; ``MatchaRunConfig`` validates the resolved config; the engine
 then runs it with exact resume (rerun the same command), MLflow tracking (``MLFLOW_TRACKING_URI``) and
@@ -64,9 +65,12 @@ def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = Matcha
         "compile": cfg.compile,
         "mixed_precision": cfg.engine.mixed_precision,
         "trainer": "ro_tts_train.engine",
+        "tags": ",".join(cfg.tags),
     }
     params = cfg.model_dump(mode="json", by_alias=True)
-    return Engine(cfg.engine_config(), adapter, datamodule.trainset, collate, identity=identity, params=params, tags=tags)
+    return Engine(
+        cfg.engine_config(), adapter, datamodule.trainset, collate, identity=identity, params=params, tags=tags
+    )
 
 
 @hydra.main(version_base="1.3", config_path="../configs", config_name="train_engine.yaml")

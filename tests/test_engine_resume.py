@@ -45,7 +45,8 @@ def _run(manifest, root, *extra, check=True, env=None, experiment="round2_s2", s
         sys.executable, "-m", "matcha.train_engine", f"experiment={experiment}", "seed=3",
         f"data.train_filelist_path={manifest}", f"data.valid_filelist_path={manifest}",
         "data.batch_size=2", "data.num_workers=2", "model.decoder.num_mid_blocks=1",
-        f"engine.max_steps={steps}", "engine.save_every=4", "engine.log_every=1", f"engine.validation_every={val_every}",
+        f"engine.max_steps={steps}", "engine.save_every=4", "engine.log_every=1",
+        f"engine.validation_every={val_every}",
         f"run_root={root}", "run_label=run", f"compile={str(COMPILE).lower()}", *hw, *extra,
     ]  # fmt: skip
     full_env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
@@ -140,8 +141,9 @@ def test_config_refuses_unknown_and_inconsistent_keys(manifest, tmp_path):
     assert not (_dir(tmp_path) / "checkpoints").exists()
 
 
-def test_mlflow_one_run_across_resume(manifest, tmp_path):
+def test_mlflow_one_run_across_resume(manifest, tmp_path, monkeypatch):
     mlflow = pytest.importorskip("mlflow")
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")  # file store for tests only (client side)
     uri = f"file://{tmp_path / 'mlruns'}"
     env = {"MLFLOW_TRACKING_URI": uri, "MLFLOW_ALLOW_FILE_STORE": "true"}
     _run(manifest, tmp_path, "engine.stop_after_step=3", env=env)
@@ -152,6 +154,7 @@ def test_mlflow_one_run_across_resume(manifest, tmp_path):
     run = client.get_run(run_id)
     assert run.info.status == "FINISHED"
     assert run.data.tags["arm"] == "round2_s2" and run.data.tags["trainer"] == "ro_tts_train.engine"
+    assert run.data.tags["tags"] == "swara1,round2,s2"
     assert run.data.params["model.n_stress"] == "3" and run.data.params["engine.clip_groups."] == "5.0"
     assert client.get_experiment(run.info.experiment_id).name == "round2-matcha"
     assert [m.step for m in client.get_metric_history(run_id, "train/loss")] == list(range(1, STEPS + 1))
@@ -168,11 +171,17 @@ def test_adaptation_starts_from_base_weights(manifest, tmp_path):
     extra = ["adapt=bas_10", f"init_from={_dir(base)}", "export_steps=[2,4]"]
     _run(manifest, adapt, *extra, experiment="round1", steps=4, val_every=2)
     final = _final_at(adapt, 4)
-    assert final["optimizer"]["state"][0]["step"].item() == 4  # Adam restarted at 0, not at the base's 8
+    # Adam restarted at 0, not at the base's 8 (a GradScaler-skipped fp16 step doesn't count)
+    assert 1 <= final["optimizer"]["state"][0]["step"].item() <= 4
     exports = sorted((_dir(adapt) / "exports").glob("step-*.pt"))
     assert [p.name for p in exports] == ["step-000000002.pt", "step-000000004.pt"]
     assert _same(torch.load(exports[-1], weights_only=True)["model"], final["model"])
-    # the base checkpoint feeds build_model; a base from another arm (n_stress) is refused
+    # a base from another arm (n_stress) is refused, and so is an unfinished base run
+    stopped = tmp_path / "stopped"
+    _run(manifest, stopped, "engine.stop_after_step=2", experiment="round1")
+    res = _run(manifest, tmp_path / "early", "adapt=bas_10", f"init_from={_dir(stopped)}", experiment="round1",
+               steps=4, val_every=2, check=False)  # fmt: skip
+    assert res.returncode != 0 and "is stopped, not finished" in res.stderr
     res = _run(manifest, tmp_path / "bad", *extra, experiment="round2_s2", steps=4, val_every=2, check=False)
     assert res.returncode != 0 and "stress_emb" in res.stderr
 
@@ -186,7 +195,6 @@ def _final_at(root, step):
 
 def test_init_weights_are_the_base_checkpoint(manifest, tmp_path):
     from hydra import compose, initialize_config_dir
-
     from matcha.adapter import MatchaAdapter
     from matcha.train_engine import load_config
 

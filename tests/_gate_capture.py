@@ -103,7 +103,6 @@ class GateCallback(Callback):
 def run_engine(out: str, init_state: str, overrides: list[str]) -> None:
     """Engine side: the real ``build_engine`` with an adapter that records the same quantities."""
     from hydra import compose, initialize_config_dir
-
     from matcha.adapter import MatchaAdapter
     from matcha.train_engine import build_engine, load_config
 

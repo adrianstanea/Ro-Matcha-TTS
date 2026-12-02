@@ -184,8 +184,6 @@ class MatchaRunConfig(_Strict):
             "data": self.data.model_dump(mode="json", by_alias=True),
             "seed": self.seed,
             "compile": self.compile,
-            "init_from": self.init_from,
-            "init_sha256": init_sha256,
+            "init_sha256": init_sha256,  # the weights, not the path spelling
             "export_steps": list(self.export_steps),
         }
-

@@ -40,13 +40,23 @@ def file_sha256(path: str | os.PathLike) -> str:
 
 
 def resolve_init(init_from: str) -> Path:
-    """A checkpoint file, or a run dir whose newest verified engine checkpoint is used."""
+    """A checkpoint file, or a *finished* engine run dir whose final checkpoint is used.
+
+    A run that is still training (or was stopped) is refused: its newest checkpoint moves and rotates.
+    """
     path = Path(init_from)
     manifest = path / "checkpoints" / "manifest.json"
     if path.is_dir():
         if not manifest.exists():
             raise FileNotFoundError(f"{path} is neither a checkpoint file nor a run dir with {manifest.name}")
-        gen = json.loads(manifest.read_text())["generations"][-1]
+        status = path / "status.json"
+        state = json.loads(status.read_text())["state"] if status.exists() else "unknown"
+        if state != "finished":
+            raise ValueError(f"base run {path} is {state}, not finished; pass a checkpoint file to use it anyway")
+        generations = json.loads(manifest.read_text())["generations"]
+        if not generations:
+            raise FileNotFoundError(f"{manifest} lists no checkpoint")
+        gen = generations[-1]
         path = manifest.parent / gen["file"]
         if file_sha256(path) != gen["sha256"]:
             raise ValueError(f"{path} fails its manifest checksum")
@@ -71,12 +81,19 @@ def _publish(path: Path, obj: Any) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 class MatchaAdapter(TrainAdapter):
     def __init__(self, cfg: MatchaRunConfig, val_dataset=None, collate_fn=None) -> None:
         self.cfg = cfg
         self.init_path = resolve_init(cfg.init_from) if cfg.init_from else None
+        for stale in (Path(cfg.engine.run_dir) / "exports").glob(".*.tmp-*"):
+            stale.unlink()  # left by a crash mid-export; never a finished export
         self.val_loader = None
         if val_dataset is not None:
             self.val_loader = torch.utils.data.DataLoader(  # as TextMelDataModule.val_dataloader
@@ -107,7 +124,9 @@ class MatchaAdapter(TrainAdapter):
     def validate(self, model: torch.nn.Module, step: int) -> dict[str, float] | None:
         if step in self.cfg.export_steps:
             weights = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-            _publish(Path(self.cfg.engine.run_dir) / "exports" / f"step-{step:09d}.pt", {"model": weights, "step": step})
+            _publish(
+                Path(self.cfg.engine.run_dir) / "exports" / f"step-{step:09d}.pt", {"model": weights, "step": step}
+            )
         if self.val_loader is None:
             return None
         from accelerate.utils import send_to_device  # pylint: disable=import-outside-toplevel

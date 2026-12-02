@@ -77,6 +77,9 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
 
     plugins, ckpt_path = [], cfg.get("ckpt_path")
     resume_dir = cfg.get("resume_dir")
+    if cfg.get("arm") and not resume_dir:
+        raise SystemExit(f"experiment arm {cfg.arm} trains through the engine: python -m matcha.train_engine "
+                         f"experiment={cfg.arm} (the Lightning reference is experiment=lightning/{cfg.arm})")
     if resume_dir:
         # Round 1-3 exact resume (docs/ROUND1.md in the dissertation repo, ADR 0013)
         from omegaconf import OmegaConf  # pylint: disable=import-outside-toplevel

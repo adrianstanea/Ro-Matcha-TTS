@@ -24,7 +24,7 @@ run_label: ${run_name}
 
 engine: # ro_tts_train.EngineConfig
   run_dir: ${run_root}/${run_label}/seed-${seed}
-  run_uid: matcha-${run_label}-seed${seed}
+  run_uid: matcha-engine-${run_label}-seed${seed} # never the legacy Lightning uid
   seed: ${seed}
   batch_size: ${data.batch_size}
   max_steps: 1125000 # arXiv:2603.24116: 1.125M iterations, batch 16

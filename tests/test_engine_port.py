@@ -52,7 +52,9 @@ def manifest(tmp_path_factory):
 
 
 def _env():
-    env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), str(ROOT / "tests"), os.environ.get("PYTHONPATH", "")])}
+    env = os.environ | {
+        "PYTHONPATH": os.pathsep.join([str(ROOT), str(ROOT / "tests"), os.environ.get("PYTHONPATH", "")])
+    }
     env.pop("MLFLOW_TRACKING_URI", None)
     return env
 
