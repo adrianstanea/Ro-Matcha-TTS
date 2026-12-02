@@ -147,6 +147,16 @@ class ResumeCallback(Callback):
         if self.stop.requested:
             trainer.should_stop = True
 
+    def on_train_epoch_start(self, trainer, pl_module) -> None:
+        # Lightning passes epoch_progress.processed to set_epoch, which counts the replayed epoch
+        # end twice after a restart on an epoch end. current_epoch is right in both cases. This
+        # hook runs after Lightning's call and before the epoch's iterator is created; it is
+        # skipped on mid-epoch restarts, where Lightning's value is right and the pending
+        # position must be kept.
+        sampler = getattr(trainer.datamodule, "train_sampler", None)
+        if sampler is not None:
+            sampler.set_epoch(trainer.current_epoch)
+
     def on_train_epoch_end(self, trainer, pl_module) -> None:
         if self._save_at_epoch_end:
             self._save_at_epoch_end = False
