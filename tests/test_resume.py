@@ -95,8 +95,9 @@ def test_resume_refuses_changed_identity(manifests, controls, tmp_path):
     assert res.returncode != 0 and "run identity changed" in (res.stdout + res.stderr)
 
 
-def test_mlflow_one_run_across_resume(manifests, tmp_path):
+def test_mlflow_one_run_across_resume(manifests, tmp_path, monkeypatch):
     mlflow = pytest.importorskip("mlflow")
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")  # file store for tests only
     uri = f"file://{tmp_path / 'mlruns'}"
     run_dir = tmp_path / "run"
     _run(manifests, run_dir, "+callbacks.resume.stop_after_step=3", extra_env={"MLFLOW_TRACKING_URI": uri, "MLFLOW_ALLOW_FILE_STORE": "true"})
