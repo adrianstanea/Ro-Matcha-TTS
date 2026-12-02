@@ -1,4 +1,4 @@
-"""ADR 0013 resume checks for Matcha-TTS under Lightning on CPU (A0-A3, mid-epoch and epoch boundary).
+"""LEGACY reference: ADR 0013 resume checks for Matcha-TTS under Lightning on CPU (A0-A3, mid-epoch and epoch boundary).
 
 10 utterances with batch size 2 give 5 batches per epoch. Validation runs every epoch (after step
 5) and as a sanity check at start, so the test also proves validation can't move the training RNG.
@@ -31,7 +31,7 @@ def manifests(tmp_path_factory):
 
 
 def _run(manifests, run_dir, *extra, check=True, extra_env=None):
-    cmd = [sys.executable, "matcha/train.py", "experiment=round2_s2", "seed=3",
+    cmd = [sys.executable, "matcha/train.py", "experiment=lightning/round2_s2", "seed=3",
            f"data.train_filelist_path={manifests / 'train.jsonl'}", f"data.valid_filelist_path={manifests / 'val.jsonl'}",
            "data.batch_size=2", "data.num_workers=2", f"trainer.max_steps={STEPS}", "trainer.accelerator=cpu",
            "trainer.devices=1", "trainer.precision=32", "trainer.check_val_every_n_epoch=1",

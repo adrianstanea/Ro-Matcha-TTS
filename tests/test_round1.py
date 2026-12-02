@@ -29,7 +29,7 @@ def _cfg(experiment):
         "model.decoder.num_mid_blocks=1",
     ]
     with initialize_config_dir(config_dir=str(CONFIGS), version_base="1.3"):
-        return compose(config_name="train.yaml", overrides=overrides)
+        return compose(config_name="train_engine.yaml", overrides=overrides)
 
 
 def _batch_and_model(experiment):
