@@ -156,14 +156,15 @@ class MatchaRunConfig(_Strict):
             "model.n_feats vs data.n_feats": (m.n_feats, d.n_feats),
             "model.data_statistics vs data.data_statistics": (m.data_statistics, d.data_statistics),
             "model.use_precomputed_durations vs data.load_durations": (m.use_precomputed_durations, d.load_durations),
-            "model.n_spks vs data.n_spks vs encoder_params.n_spks": (m.n_spks, d.n_spks, m.encoder.encoder_params.n_spks),
+            "n_spks (model, data, encoder_params)": (m.n_spks, d.n_spks, m.encoder.encoder_params.n_spks),
             "model.spk_emb_dim vs encoder_params.spk_emb_dim": (m.spk_emb_dim, m.encoder.encoder_params.spk_emb_dim),
         }
         for what, values in same.items():
             if len(set(map(repr, values))) != 1:
                 raise ValueError(f"{what} disagree: {values}")
         if (m.n_spks > 1) != (self.arm in SPEAKER_ARMS):
-            raise ValueError(f"arm {self.arm} needs n_spks {'> 1' if self.arm in SPEAKER_ARMS else '= 1'}, got {m.n_spks}")
+            need = "> 1" if self.arm in SPEAKER_ARMS else "= 1"
+            raise ValueError(f"arm {self.arm} needs n_spks {need}, got {m.n_spks}")
         if (m.n_stress == 3) != (d.stress_mode == "factorised"):
             raise ValueError(f"model.n_stress={m.n_stress} doesn't match data.stress_mode={d.stress_mode}")
         if e.compile_targets:

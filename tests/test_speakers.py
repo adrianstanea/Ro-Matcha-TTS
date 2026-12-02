@@ -74,7 +74,7 @@ def test_stored_maps_must_be_sorted_and_unique():
 def test_sha_changes_with_the_map():
     shas = {
         smap().sha256,
-        smap(speakers=SPEAKERS[:15] + ("t15",)).sha256,
+        smap(speakers=(*SPEAKERS[:15], "t15")).sha256,
         smap(adapt="bas").sha256,
         smap(adapt="sgs").sha256,
     }
@@ -135,7 +135,7 @@ def test_resume_refuses_another_map():
     c = cfg("experiment=round1_spk", "model.decoder.num_mid_blocks=1")
     adapter = MatchaAdapter(c, speakers=smap())
     adapter.load_state_dict(adapter.state_dict())
-    other = MatchaAdapter(c, speakers=smap(speakers=SPEAKERS[:15] + ("t15",)))
+    other = MatchaAdapter(c, speakers=smap(speakers=(*SPEAKERS[:15], "t15")))
     with pytest.raises(RuntimeError, match="speaker map changed"):
         adapter.load_state_dict(other.state_dict())
     assert MatchaAdapter(cfg("experiment=round1")).state_dict() == {}  # default arms' checkpoints unchanged

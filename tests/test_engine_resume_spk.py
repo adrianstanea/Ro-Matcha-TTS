@@ -66,7 +66,7 @@ def manifests(tmp_path_factory):
     _write(d / "train.jsonl", train)
     _write(d / "adapt.jsonl", by_spk[speakers[0]][:4])  # one speaker outside the base map
     _write(d / "overfit.jsonl", train[:4])
-    _write(d / "val_unknown.jsonl", train + [by_spk[speakers[-1]][0]])  # speakers[-1] is not trained on
+    _write(d / "val_unknown.jsonl", [*train, by_spk[speakers[-1]][0]])  # speakers[-1] is not trained on
     _write(d / "relabelled.jsonl", [(r | {"speaker": "zz" + r["speaker"]}) if r is train[0] else r for r in train])
     return d
 

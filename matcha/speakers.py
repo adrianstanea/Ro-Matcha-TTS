@@ -36,7 +36,7 @@ class SpeakerMap(BaseModel):
             raise ValueError(f"adaptation speaker {self.adapt_speaker!r} is already in the base map")
         ctx = info.context or {}
         if "n_spks" in ctx and ctx["n_spks"] != len(self.speakers):
-            raise ValueError(f"model n_spks={ctx['n_spks']} but the training manifest has {len(self.speakers)} speakers")
+            raise ValueError(f"n_spks={ctx['n_spks']} but the training manifest has {len(self.speakers)} speakers")
         unknown = sorted(set(ctx.get("val_speakers", ())) - set(self.speakers))
         if unknown:
             raise ValueError(f"{len(unknown)} validation speaker(s) not in the speaker map")

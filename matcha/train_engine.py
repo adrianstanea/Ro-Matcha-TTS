@@ -50,7 +50,8 @@ def speaker_map(cfg: MatchaRunConfig) -> SpeakerMap | None:
     adapt = None
     if base_map is not None:
         if len(set(train)) != 1:
-            raise ValueError(f"an adaptation set must hold one speaker, {cfg.data.train_filelist_path} has {len(set(train))}")
+            n = len(set(train))
+            raise ValueError(f"an adaptation set must hold one speaker, {cfg.data.train_filelist_path} has {n}")
         train, adapt = base_map.speakers, train[0]
     return SpeakerMap.build(
         train,
