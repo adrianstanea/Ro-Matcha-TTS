@@ -30,14 +30,17 @@ def manifests(tmp_path_factory):
     return d
 
 
-def _run(manifests, run_dir, *extra, check=True):
+def _run(manifests, run_dir, *extra, check=True, extra_env=None):
     cmd = [sys.executable, "matcha/train.py", "experiment=round2_s2", "seed=3",
            f"data.train_filelist_path={manifests / 'train.jsonl'}", f"data.valid_filelist_path={manifests / 'val.jsonl'}",
            "data.batch_size=2", "data.num_workers=2", f"trainer.max_steps={STEPS}", "trainer.accelerator=cpu",
            "trainer.devices=1", "trainer.precision=32", "trainer.check_val_every_n_epoch=1",
            "model.decoder.num_mid_blocks=1", "callbacks.resume.save_every_n_steps=4", "callbacks.rich_progress_bar=null",
            f"resume_dir={run_dir}", f"paths.log_dir={run_dir.parent / 'logs'}", *extra]
-    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=1800)
+    env = os.environ | (extra_env or {})
+    if not extra_env:
+        env.pop("MLFLOW_TRACKING_URI", None)
+    res = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=1800)
     if check:
         assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-5000:]
     return res
@@ -90,3 +93,22 @@ def test_resume_refuses_changed_identity(manifests, controls, tmp_path):
     _run(manifests, run_dir, "+callbacks.resume.stop_after_step=2")
     res = _run(manifests, run_dir, "data.batch_size=4", check=False)
     assert res.returncode != 0 and "run identity changed" in (res.stdout + res.stderr)
+
+
+def test_mlflow_one_run_across_resume(manifests, tmp_path):
+    mlflow = pytest.importorskip("mlflow")
+    uri = f"file://{tmp_path / 'mlruns'}"
+    run_dir = tmp_path / "run"
+    _run(manifests, run_dir, "+callbacks.resume.stop_after_step=3", extra_env={"MLFLOW_TRACKING_URI": uri})
+    run_id = json.loads((run_dir / "run.json").read_text())["mlflow_run_id"]
+    _run(manifests, run_dir, extra_env={"MLFLOW_TRACKING_URI": uri})
+    assert json.loads((run_dir / "run.json").read_text())["mlflow_run_id"] == run_id
+    man = json.loads((run_dir / "checkpoints" / "manifest.json").read_text())
+    ckpt = torch.load(run_dir / "checkpoints" / man["generations"][-1]["file"], weights_only=True)
+    assert ckpt["ro_tts"]["mlflow_run_id"] == run_id
+    client = mlflow.tracking.MlflowClient(tracking_uri=uri)
+    run = client.get_run(run_id)
+    assert run.info.status == "FINISHED" and run.data.tags["arm"] == "round2_s2"
+    assert client.get_experiment(run.info.experiment_id).name == "round2-matcha"
+    assert [m.step for m in client.get_metric_history(run_id, "train/loss")] == list(range(1, STEPS + 1))
+    assert len(client.search_runs([run.info.experiment_id])) == 1

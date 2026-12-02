@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import hydra
+from hydra.core.hydra_config import HydraConfig
 import lightning as L
 import rootutils
 from lightning import Callback, LightningDataModule, LightningModule, Trainer
@@ -77,7 +78,7 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     if resume_dir:
         # Round 1-3 exact resume (docs/ROUND1.md in the dissertation repo, ADR 0013)
         from omegaconf import OmegaConf  # pylint: disable=import-outside-toplevel
-        from ro_tts_train import run_identity  # pylint: disable=import-outside-toplevel
+        from ro_tts_train import RunTracker, experiment_name, run_identity  # pylint: disable=import-outside-toplevel
 
         from matcha.utils.resumable import ResumeCallback, StoreCheckpointIO, write_status
 
@@ -88,10 +89,37 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
                               "max_steps": cfg.trainer.max_steps, "precision": cfg.trainer.precision}),
             resolve=True)
         identity = run_identity(identity_cfg, str(Path(__file__).resolve().parents[1]), cfg.data.train_filelist_path)
+        ckpt_path = io.latest_checkpoint() or ckpt_path
+
+        # MLflow (ADR 0004): one run per resume_dir; its id lives in run.json and in every checkpoint.
+        import os  # pylint: disable=import-outside-toplevel
+
+        import torch  # pylint: disable=import-outside-toplevel
+
+        if ckpt_path and os.environ.get("MLFLOW_TRACKING_URI") and not Path(resume_dir, "run.json").exists():
+            saved = torch.load(ckpt_path, map_location="cpu", weights_only=True).get("ro_tts", {})
+            if saved.get("mlflow_run_id") is None:
+                raise SystemExit("this run's checkpoints were made without MLflow tracking; "
+                                 "unset MLFLOW_TRACKING_URI to resume it")
+        arm = cfg.get("experiment_arm") or HydraConfig.get().runtime.choices.get("experiment", "unknown")
+        tracker = RunTracker.open(
+            resume_dir, experiment_name("matcha", arm), f"matcha-{arm}-seed{cfg.seed}", params=identity_cfg,
+            tags={"model": "matcha", "arm": arm, "seed": cfg.seed, "round": arm.split("_", 1)[0],
+                  "umbrella_sha": os.environ.get("RO_TTS_UMBRELLA_SHA", "unknown"),
+                  "code_commit": identity["code_commit"], "train_manifest_sha256": identity["train_manifest_sha256"],
+                  "image": identity["image"], "torch": identity["torch"],
+                  "deterministic": cfg.trainer.get("deterministic"), "compile": bool(cfg.get("compile"))})
+        identity["mlflow_run_id"] = tracker.run_id
+        if not ckpt_path:
+            tracker.log_text(OmegaConf.to_yaml(cfg, resolve=True), "config/config.yaml")
+            tracker.log_dict(identity, "config/identity.json")
+        import atexit  # pylint: disable=import-outside-toplevel
+
+        atexit.register(lambda: tracker.close("FAILED") if tracker.enabled else None)  # crash -> FAILED
         for cb in callbacks:
             if isinstance(cb, ResumeCallback):
                 cb.identity = identity
-        ckpt_path = io.latest_checkpoint() or ckpt_path
+                cb.tracker = tracker
         log.info(f"Resume dir {resume_dir}; starting from {ckpt_path or 'scratch'}")
         write_status(resume_dir, state="running", ckpt=ckpt_path)
 
@@ -117,6 +145,7 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         if resume_dir:
             stopped = any(getattr(cb, "stop", None) and cb.stop.requested for cb in callbacks)
             write_status(resume_dir, state="stopped" if stopped else "finished", step=trainer.global_step)
+            tracker.close("KILLED" if stopped else "FINISHED")
 
     train_metrics = trainer.callback_metrics
 

@@ -92,6 +92,7 @@ class ResumeCallback(Callback):
         self.stop_after = stop_after_step
         self.metrics_file = metrics_file
         self.identity: dict | None = None
+        self.tracker = None  # ro_tts_train.RunTracker, set by train.py
         self.stop = GracefulStop()
         self._epoch: int | None = None
         self._consumed = 0
@@ -100,6 +101,7 @@ class ResumeCallback(Callback):
 
     def on_save_checkpoint(self, trainer, pl_module, checkpoint) -> None:
         checkpoint["ro_tts"] = {"rng": capture_rng(), "identity": self.identity, "seed": self.seed,
+                                "mlflow_run_id": (self.identity or {}).get("mlflow_run_id"),
                                 "sampler": {"epoch": trainer.current_epoch, "consumed": self._consumed,
                                             "batches_per_epoch": int(trainer.num_training_batches)}}
 
@@ -133,6 +135,9 @@ class ResumeCallback(Callback):
             loss = outputs["loss"] if isinstance(outputs, dict) else outputs
             with open(self.metrics_file, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"step": step, "epoch": epoch, "loss": float(loss), "time": time.time()}) + "\n")
+        if self.tracker is not None:
+            loss = outputs["loss"] if isinstance(outputs, dict) else outputs
+            self.tracker.log_metrics({"train/loss": float(loss)}, step)
         if self.stop_after and step == self.stop_after:
             self.stop.requested = True
         last = trainer.max_steps > 0 and step >= trainer.max_steps
