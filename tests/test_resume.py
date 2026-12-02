@@ -44,7 +44,8 @@ def _run(manifests, run_dir, *extra, check=True):
 
 
 def _losses(run_dir):
-    return [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
+    rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
+    return [{k: v for k, v in r.items() if k != "time"} for r in rows]  # wall-clock differs by design
 
 
 def _final_weights(run_dir):

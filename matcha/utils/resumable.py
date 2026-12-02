@@ -132,7 +132,7 @@ class ResumeCallback(Callback):
         if self.metrics_file:
             loss = outputs["loss"] if isinstance(outputs, dict) else outputs
             with open(self.metrics_file, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"step": step, "epoch": epoch, "loss": float(loss)}) + "\n")
+                fh.write(json.dumps({"step": step, "epoch": epoch, "loss": float(loss), "time": time.time()}) + "\n")
         if self.stop_after and step == self.stop_after:
             self.stop.requested = True
         last = trainer.max_steps > 0 and step >= trainer.max_steps
