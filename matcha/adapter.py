@@ -1,0 +1,126 @@
+"""Matcha-TTS adapter for the shared accelerate training engine (``ro_tts_train.Engine``, ADR 0017).
+
+The adapter reuses the LightningModule's own code so the engine path computes exactly what the verified
+Lightning path computed (porting gate: tests/test_engine_port.py):
+
+- the model is built by Hydra from the validated model config, as ``matcha/train.py`` does;
+- the optimizer comes from ``MatchaTTS.configure_optimizers`` itself (Adam, no scheduler in the Round
+  configs; a scheduler is refused because Lightning's epoch/step interval semantics aren't ported);
+- the loss is ``sum(get_losses(batch).values())``, as ``BaseLightningClass.training_step`` returns it
+  (duration + prior + flow-matching loss, unweighted; ``prior_loss=false`` makes that term 0);
+- gradient clipping, fp16 AMP and its GradScaler, data order and per-step reseeding are the engine's
+  (``clip_groups {"": 5.0}`` = Lightning's ``gradient_clip_val=5.0`` global norm).
+
+Validation is losses only (no synthesis). The same hook writes the weights-only exports that adaptation
+runs keep at fixed steps (``export_steps``), because the engine's checkpoint store keeps only the newest
+generations.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import hydra
+import torch
+from ro_tts_train import TrainAdapter
+
+from matcha.engine_config import MatchaRunConfig
+
+
+def file_sha256(path: str | os.PathLike) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def resolve_init(init_from: str) -> Path:
+    """A checkpoint file, or a run dir whose newest verified engine checkpoint is used."""
+    path = Path(init_from)
+    manifest = path / "checkpoints" / "manifest.json"
+    if path.is_dir():
+        if not manifest.exists():
+            raise FileNotFoundError(f"{path} is neither a checkpoint file nor a run dir with {manifest.name}")
+        gen = json.loads(manifest.read_text())["generations"][-1]
+        path = manifest.parent / gen["file"]
+        if file_sha256(path) != gen["sha256"]:
+            raise ValueError(f"{path} fails its manifest checksum")
+    return path
+
+
+def load_init_weights(model: torch.nn.Module, path: Path) -> None:
+    """Weights only, from an engine checkpoint (``model``), a Lightning one (``state_dict``) or an export."""
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    weights = next((state[k] for k in ("model", "state_dict") if k in state), None)
+    if weights is None:
+        raise KeyError(f"{path} has no 'model' or 'state_dict' entry")
+    model.load_state_dict(weights)  # strict: a base from another arm (e.g. n_stress) must fail
+
+
+def _publish(path: Path, obj: Any) -> None:
+    """torch.save to a temporary file in the same directory, fsync, then rename."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    with open(tmp, "wb") as fh:
+        torch.save(obj, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+class MatchaAdapter(TrainAdapter):
+    def __init__(self, cfg: MatchaRunConfig, val_dataset=None, collate_fn=None) -> None:
+        self.cfg = cfg
+        self.init_path = resolve_init(cfg.init_from) if cfg.init_from else None
+        self.val_loader = None
+        if val_dataset is not None:
+            self.val_loader = torch.utils.data.DataLoader(  # as TextMelDataModule.val_dataloader
+                val_dataset,
+                batch_size=cfg.data.batch_size,
+                shuffle=False,
+                drop_last=True,
+                num_workers=0,
+                collate_fn=collate_fn,
+            )
+
+    def build_model(self) -> torch.nn.Module:
+        model = hydra.utils.instantiate(self.cfg.model.model_dump(by_alias=True))
+        if self.init_path is not None:
+            load_init_weights(model, self.init_path)
+        return model
+
+    def configure_optimizer(self, model: torch.nn.Module) -> torch.optim.Optimizer:
+        out = model.configure_optimizers()
+        if "lr_scheduler" in out:
+            raise NotImplementedError("Matcha's Lightning schedulers aren't ported to the engine path")
+        return out["optimizer"]
+
+    def training_step(self, model: torch.nn.Module, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
+        losses = model.get_losses(batch)
+        return sum(losses.values()), losses  # exactly BaseLightningClass.training_step's total
+
+    def validate(self, model: torch.nn.Module, step: int) -> dict[str, float] | None:
+        if step in self.cfg.export_steps:
+            weights = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            _publish(Path(self.cfg.engine.run_dir) / "exports" / f"step-{step:09d}.pt", {"model": weights, "step": step})
+        if self.val_loader is None:
+            return None
+        from accelerate.utils import send_to_device  # pylint: disable=import-outside-toplevel
+
+        # Same flow-matching noise at every validation, so successive values are comparable. The engine
+        # restores the training RNG afterwards.
+        torch.manual_seed(self.cfg.seed)
+        device = next(model.parameters()).device
+        sums: dict[str, float] = {}
+        for batch in self.val_loader:
+            losses = model.get_losses(send_to_device(batch, device))
+            losses["loss"] = sum(losses.values())
+            for k, v in losses.items():
+                sums[k] = sums.get(k, 0.0) + float(v)
+        n = len(self.val_loader)
+        return {k: v / n for k, v in sums.items()} if n else None

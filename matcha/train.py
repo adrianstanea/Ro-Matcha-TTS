@@ -1,4 +1,6 @@
 from pathlib import Path
+# LEGACY: Round arms train through matcha/train_engine.py (shared accelerate engine, ADR 0017). This Lightning
+# entry point is kept only as the verified reference for the porting gate (tests/test_engine_port.py).
 from typing import Any, Dict, List, Optional, Tuple
 
 import hydra

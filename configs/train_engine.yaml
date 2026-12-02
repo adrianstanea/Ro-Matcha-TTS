@@ -1,0 +1,46 @@
+# Matcha-TTS on the shared accelerate engine (ADR 0017): every Round arm trains through this config.
+#   python -m matcha.train_engine experiment=<arm> seed=<s>                                 # base model
+#   python -m matcha.train_engine experiment=<arm> adapt=bas_10 init_from=<base run dir> seed=<s>
+# The resolved config is validated by matcha.engine_config.MatchaRunConfig (unknown keys are errors).
+# The legacy Lightning path (matcha/train.py, configs/train.yaml) is kept only as the porting-gate reference.
+defaults:
+  - _self_
+  - data: swara_round1
+  - model: matcha
+  - experiment: null
+  - adapt: null
+
+arm: ??? # set by the experiment config
+round: ??? # MLflow experiment <round>-matcha
+run_name: ???
+tags: []
+seed: 1234
+compile: false # torch.compile of the encoder and decoder estimator forwards (one fixed setting per model)
+init_from: null # base checkpoint (file or run dir): weights only, fresh optimizer and scheduler
+export_steps: [] # weights-only exports kept at these steps (adaptation), written by the validation hook
+adaptation: null # adaptation set name, set by the adapt config
+run_root: /store/runs/matcha
+run_label: ${run_name}
+
+engine: # ro_tts_train.EngineConfig
+  run_dir: ${run_root}/${run_label}/seed-${seed}
+  run_uid: matcha-${run_label}-seed${seed}
+  seed: ${seed}
+  batch_size: ${data.batch_size}
+  max_steps: 1125000 # arXiv:2603.24116: 1.125M iterations, batch 16
+  save_every: 5000
+  log_every: 100
+  validation_every: 11720 # as Lightning's check_val_every_n_epoch=10: 10 epochs x 1,172 batches of 16
+  mixed_precision: fp16 # V100: fp16 AMP with GradScaler, never bf16
+  deterministic: true # bitwise-reproducible runs and resume on the GPU (docs/ROUND1.md section 8)
+  clip_groups:
+    "": 5.0 # Lightning gradient_clip_val=5.0, algorithm "norm": one global norm over all parameters
+  num_workers: ${data.num_workers}
+  experiment: ${round}-matcha
+  run_name: matcha-${run_label}-seed${seed}
+
+hydra:
+  run:
+    dir: ${engine.run_dir}/hydra/${now:%Y-%m-%d_%H-%M-%S}
+  job:
+    chdir: false

@@ -1,26 +1,14 @@
 # @package _global_
 # Reference arm: stress marks kept as tokens, as in arXiv:2603.24116.
-#   python matcha/train.py experiment=round1_marks seed=<s>
+#   python -m matcha.train_engine experiment=round1_marks seed=<s>
 defaults:
   - override /data: swara_round1.yaml
 
+arm: round1_marks
+round: round1
 tags: ["swara1", "round1", "marks"]
 run_name: round1-marks
 data:
   stress_mode: marks
 model:
   n_stress: 0
-trainer:
-  max_steps: 1125000 # arXiv:2603.24116: 1.125M iterations, batch 16
-  deterministic: true # bitwise-reproducible runs and resume on the GPU (docs/ROUND1.md section 8)
-  enable_checkpointing: false # else Lightning adds a default ModelCheckpoint that also writes here
-test: false
-# Exact resume (ADR 0013): rerunning the same command continues from the newest verified checkpoint.
-resume_dir: /store/runs/matcha/${run_name}/seed-${seed}
-callbacks:
-  model_checkpoint: null # replaced by the resume callback and its atomic checkpoint store
-  resume:
-    _target_: matcha.utils.resumable.ResumeCallback
-    save_every_n_steps: 5000
-    seed: ${seed}
-    metrics_file: ${resume_dir}/metrics.jsonl

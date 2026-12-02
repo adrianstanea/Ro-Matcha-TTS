@@ -1,0 +1,29 @@
+# @package _global_
+# LEGACY Lightning path, kept only as the reference for the engine porting gate (tests/test_engine_port.py).
+# Round arms train through matcha/train_engine.py (configs/experiment/round2_s2.yaml).
+# Round 2, arm S2: factorised stress embedding. Same tokens and alignment as round1; only the per-phoneme stress id (0/1/2) is added to the phoneme embedding.
+#   python matcha/train.py experiment=lightning/round2_s2 seed=<s>
+defaults:
+  - override /data: swara_round1.yaml
+
+tags: ["swara1", "round2", "s2"]
+run_name: round2-s2
+data:
+  stress_mode: factorised
+model:
+  n_stress: 3
+trainer:
+  max_steps: 1125000 # arXiv:2603.24116: 1.125M iterations, batch 16
+  deterministic: true # bitwise-reproducible runs and resume on the GPU (docs/ROUND1.md section 8)
+  enable_checkpointing: false # else Lightning adds a default ModelCheckpoint that also writes here
+test: false
+experiment_arm: round2_s2 # MLflow experiment/tags as before the move to experiment/lightning/
+# Exact resume (ADR 0013): rerunning the same command continues from the newest verified checkpoint.
+resume_dir: /store/runs/matcha-lightning/${run_name}/seed-${seed}
+callbacks:
+  model_checkpoint: null # replaced by the resume callback and its atomic checkpoint store
+  resume:
+    _target_: matcha.utils.resumable.ResumeCallback
+    save_every_n_steps: 5000
+    seed: ${seed}
+    metrics_file: ${resume_dir}/metrics.jsonl

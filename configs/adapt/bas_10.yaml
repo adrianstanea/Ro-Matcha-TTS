@@ -1,0 +1,19 @@
+# @package _global_
+# Speaker adaptation to BAS with 10 utterances (arXiv:2603.24116 section 3.4: batch 4 for the 10-utterance
+# sets, 16 for the larger ones; the legacy lists hold 950, not 1,000). Starts from a base checkpoint: weights only,
+# fresh optimizer. Exports at 120, 400, 1,000 and 4,000 steps cover both readings of the paper (docs/ROUND1.md 1).
+#   python -m matcha.train_engine experiment=<base arm> adapt=bas_10 init_from=<base run dir or file> seed=<s>
+adaptation: bas_10
+init_from: ???
+run_label: ${run_name}-adapt-bas_10
+tags: ["swara1", "adapt", "bas", "n10"]
+export_steps: [120, 400, 1000, 4000]
+data:
+  train_filelist_path: /store/manifests/swara1-round1-f30751f/adapt_bas_10.jsonl
+  batch_size: 4
+engine:
+  max_steps: 4000
+  save_every: 1000
+  log_every: 10
+  validation_every: 40 # divides every export step; validation losses are computed at each call
+  experiment: adapt-matcha
