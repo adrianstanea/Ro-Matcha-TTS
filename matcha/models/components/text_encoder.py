@@ -104,6 +104,8 @@ class RotaryPositionalEmbeddings(nn.Module):
     by an angle depending on the position of the token.
     """
 
+    CACHE_LEN = 4096  # phoneme tokens (with blanks); SWARA utterances stay far below this
+
     def __init__(self, d: int, base: int = 10_000):
         r"""
         * `d` is the number of features $d$
@@ -124,8 +126,11 @@ class RotaryPositionalEmbeddings(nn.Module):
         if self.cos_cached is not None and x.shape[0] <= self.cos_cached.shape[0]:
             return
 
-        # Get sequence length
-        seq_len = x.shape[0]
+        # Build for at least CACHE_LEN positions at once. The cached values per position don't depend on the
+        # cache length, but a cache that grows with the longest sequence seen so far makes torch.compile
+        # recompile on every new maximum and gives a process-history-dependent graph, so a resumed run
+        # compiles different kernels than an uninterrupted one (docs/ROUND1.md; s5b compile resume test).
+        seq_len = max(x.shape[0], self.CACHE_LEN)
 
         # $\Theta = {\theta_i = 10000^{-\frac{2(i-1)}{d}}, i \in [1, 2, ..., \frac{d}{2}]}$
         theta = 1.0 / (self.base ** (torch.arange(0, self.d, 2).float() / self.d)).to(x.device)
