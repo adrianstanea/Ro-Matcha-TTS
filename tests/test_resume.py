@@ -99,9 +99,9 @@ def test_mlflow_one_run_across_resume(manifests, tmp_path):
     mlflow = pytest.importorskip("mlflow")
     uri = f"file://{tmp_path / 'mlruns'}"
     run_dir = tmp_path / "run"
-    _run(manifests, run_dir, "+callbacks.resume.stop_after_step=3", extra_env={"MLFLOW_TRACKING_URI": uri})
+    _run(manifests, run_dir, "+callbacks.resume.stop_after_step=3", extra_env={"MLFLOW_TRACKING_URI": uri, "MLFLOW_ALLOW_FILE_STORE": "true"})
     run_id = json.loads((run_dir / "run.json").read_text())["mlflow_run_id"]
-    _run(manifests, run_dir, extra_env={"MLFLOW_TRACKING_URI": uri})
+    _run(manifests, run_dir, extra_env={"MLFLOW_TRACKING_URI": uri, "MLFLOW_ALLOW_FILE_STORE": "true"})
     assert json.loads((run_dir / "run.json").read_text())["mlflow_run_id"] == run_id
     man = json.loads((run_dir / "checkpoints" / "manifest.json").read_text())
     ckpt = torch.load(run_dir / "checkpoints" / man["generations"][-1]["file"], weights_only=True)
