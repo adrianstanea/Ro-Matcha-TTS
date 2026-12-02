@@ -24,7 +24,11 @@ sys.path.insert(0, str(ROOT))
 
 SEED = 1
 ARMS = ("round1", "round1_marks", "round2_s2")
-EXPECTED = {}  # filled from the pre-change code (see the module docstring)
+EXPECTED = {  # computed from the pre-change code (see the module docstring)
+    "round1": "4de043b6cb9d0aaa05ac152414d4fe021972fa9e63cf63addb2c76ffc943fdc5",
+    "round1_marks": "4de043b6cb9d0aaa05ac152414d4fe021972fa9e63cf63addb2c76ffc943fdc5",
+    "round2_s2": "f4b68aededa5b47fd0d2cb36dedfa5fe44473daf7af3f41d41f469c9a7167dee",
+}
 
 
 def fingerprint(model: torch.nn.Module) -> str:
