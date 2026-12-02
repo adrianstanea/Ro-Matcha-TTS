@@ -27,7 +27,7 @@ engine: # ro_tts_train.EngineConfig
   run_uid: matcha-engine-${run_label}-seed${seed} # never the legacy Lightning uid
   seed: ${seed}
   batch_size: ${data.batch_size}
-  max_steps: 1125000 # arXiv:2603.24116: 1.125M iterations, batch 16
+  max_steps: 500000 # user decision 2026-12-03 (arXiv:2603.24116 used 1.125M iterations, batch 16)
   save_every: 5000
   log_every: 100
   validation_every: 11720 # as Lightning's check_val_every_n_epoch=10: 10 epochs x 1,172 batches of 16

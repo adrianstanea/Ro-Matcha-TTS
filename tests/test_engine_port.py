@@ -142,7 +142,7 @@ def test_engine_config_matches_lightning_reference(arm):
     for key in ("data", "model"):
         assert OmegaConf.to_container(new[key], resolve=True) == OmegaConf.to_container(ref[key], resolve=True), key
     assert (new.seed, new.run_name, new.arm) == (ref.seed, ref.run_name, ref.experiment_arm)
-    assert new.engine.max_steps == ref.trainer.max_steps
+    assert new.engine.max_steps == 500_000  # user decision 2026-12-03; the Lightning reference keeps 1.125M
     assert new.engine.clip_groups[""] == ref.trainer.gradient_clip_val
     assert ref.trainer.get("gradient_clip_algorithm", "norm") == "norm"
     assert new.engine.deterministic == ref.trainer.deterministic

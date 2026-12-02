@@ -129,10 +129,16 @@ class MatchaAdapter(TrainAdapter):
         torch.manual_seed(self.cfg.seed)
         device = next(model.parameters()).device
         sums: dict[str, Any] = {}
-        for batch in self.val_loader:
-            losses = model.get_losses(send_to_device(batch, device))
-            losses["loss"] = sum(losses.values())
-            for k, v in losses.items():
-                sums[k] = sums.get(k, 0) + v.detach()  # stays on the device: no sync per batch
+        # No new compilation here, even when the training forwards are compiled: inference graphs compiled
+        # by validation would join the compile cache, so a run resumed after a validation would pick different
+        # kernels for later training steps than an uninterrupted run. (Training graphs guard on grad mode, so
+        # under no_grad they don't match and these forwards run eagerly. torch.compiler.set_stance isn't in
+        # NGC's 2.6.0a0.)
+        with torch._dynamo.config.patch(disable=True):
+            for batch in self.val_loader:
+                losses = model.get_losses(send_to_device(batch, device))
+                losses["loss"] = sum(losses.values())
+                for k, v in losses.items():
+                    sums[k] = sums.get(k, 0) + v.detach()  # stays on the device: no sync per batch
         n = len(self.val_loader)
         return {k: float(v) / n for k, v in sums.items()} if n else None
