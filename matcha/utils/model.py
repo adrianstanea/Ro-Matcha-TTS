@@ -30,7 +30,9 @@ def generate_path(duration, mask):
     device = duration.device
 
     b, t_x, t_y = mask.shape
-    cum_duration = torch.cumsum(duration, 1)
+    # CUDA cumsum has no deterministic kernel, which blocks torch.use_deterministic_algorithms(True).
+    # Durations are whole frame counts, so a CPU cumsum gives the same values exactly.
+    cum_duration = torch.cumsum(duration.cpu(), 1).to(device)
     path = torch.zeros(b, t_x, t_y, dtype=mask.dtype).to(device=device)
 
     cum_duration_flat = cum_duration.view(b * t_x)
