@@ -76,7 +76,7 @@ def _final(root, step=STEPS):
 def _same(a, b):
     """Recursive bitwise equality of nested checkpoint state (tensors, dicts, lists, scalars)."""
     if isinstance(a, torch.Tensor):
-        return isinstance(b, torch.Tensor) and torch.equal(a, b)
+        return isinstance(b, torch.Tensor) and torch.equal(a.cpu(), b.cpu())  # GPU checkpoints hold CUDA tensors
     if isinstance(a, dict):
         return isinstance(b, dict) and a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
     if isinstance(a, (list, tuple)):
