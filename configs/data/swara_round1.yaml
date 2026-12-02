@@ -6,8 +6,11 @@ defaults:
   - _self_
 
 name: swara1-round1
-train_filelist_path: /store/manifests/swara1-round1-76c18fa/train.jsonl
-valid_filelist_path: /store/manifests/swara1-round1-76c18fa/val.jsonl
+train_filelist_path: /store/manifests/swara1-round1-f30751f/train.jsonl
+valid_filelist_path: /store/manifests/swara1-round1-f30751f/val.jsonl
 batch_size: 16
 num_workers: 8
 stress_mode: none # none (Round 1) | factorised (Round 2, S2) | marks (arXiv:2603.24116 setup)
+data_statistics: # mel mean/std over the 16-speaker train split (generate_data_statistics.py, 2026-12-02)
+  mel_mean: -4.737156867980957
+  mel_std: 2.2148447036743164

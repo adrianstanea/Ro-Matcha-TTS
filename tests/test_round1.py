@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
-MANIFEST = Path(os.environ.get("ROUND1_MANIFEST", "/store/manifests/swara1-round1-76c18fa/val.jsonl"))
+MANIFEST = Path(os.environ.get("ROUND1_MANIFEST", "/store/manifests/swara1-round1-f30751f/val.jsonl"))
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 
 pytestmark = pytest.mark.skipif(not MANIFEST.exists(), reason="round1 manifest not mounted")
