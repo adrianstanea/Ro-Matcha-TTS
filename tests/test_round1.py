@@ -71,6 +71,16 @@ def test_round2_s2_starts_identical_to_baseline():
 
 
 def test_marks_arm_adds_only_mark_tokens():
-    b_none, _ = _batch_and_model("round1")
-    b_marks, _ = _batch_and_model("round1_marks")
-    assert (b_marks["x_lengths"] >= b_none["x_lengths"]).all()
+    import hydra
+
+    sets = {}
+    for exp in ("round1", "round1_marks"):
+        dm = hydra.utils.instantiate(_cfg(exp).data)
+        dm.setup()
+        sets[exp] = dm.trainset
+    for i in range(4):
+        none, marks = sets["round1"][i], sets["round1_marks"][i]
+        assert none["filepath"] == marks["filepath"]
+        n_marks = sum(marks["x_text"].count(m) for m in "ˈˌ")
+        # add_blank doubles every symbol, so each mark adds two tokens
+        assert marks["x"].shape[-1] - none["x"].shape[-1] == 2 * n_marks
