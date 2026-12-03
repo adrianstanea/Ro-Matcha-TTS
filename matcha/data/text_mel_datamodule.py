@@ -184,9 +184,10 @@ class TextMelDataset(torch.utils.data.Dataset):
             with open(filelist_path, encoding="utf-8") as fh:
                 self.filepaths_and_text = [json.loads(line) for line in fh if line.strip()]
             self.stress_mode = stress_mode or "none"
-            unknown = {row["speaker"] for row in self.filepaths_and_text} - (speaker_ids or {}).keys()
-            if speaker_ids is not None and unknown:
-                raise ValueError(f"{len(unknown)} speaker(s) of {filelist_path} are not in the speaker map")
+            if speaker_ids is not None:
+                unknown = {row["speaker"] for row in self.filepaths_and_text} - speaker_ids.keys()
+                if unknown:
+                    raise ValueError(f"{len(unknown)} speaker(s) of {filelist_path} are not in the speaker map")
         else:
             self.filepaths_and_text = parse_filelist(filelist_path)
             self.stress_mode = None

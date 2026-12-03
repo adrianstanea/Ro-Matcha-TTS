@@ -17,6 +17,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Annotated, Self
 
+import torch
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 Speaker = Annotated[str, Field(min_length=1)]
@@ -37,7 +38,7 @@ class SpeakerMap(BaseModel):
         ctx = info.context or {}
         if "n_spks" in ctx and ctx["n_spks"] != len(self.speakers):
             raise ValueError(f"n_spks={ctx['n_spks']} but the training manifest has {len(self.speakers)} speakers")
-        unknown = sorted(set(ctx.get("val_speakers", ())) - set(self.speakers))
+        unknown = sorted(set(ctx.get("val_speakers", ())) - self.index.keys())
         if unknown:
             raise ValueError(f"{len(unknown)} validation speaker(s) not in the speaker map")
         return self
@@ -67,7 +68,7 @@ class SpeakerMap(BaseModel):
     @property
     def n_rows(self) -> int:
         """Rows of the speaker embedding: one per base speaker, plus the mean row when adapting."""
-        return len(self.index)
+        return len(self.speakers) + (self.adapt_speaker is not None)
 
     @property
     def sha256(self) -> str:
@@ -76,6 +77,20 @@ class SpeakerMap(BaseModel):
     def state(self) -> dict:
         """weights_only-loadable form stored in checkpoints and exports."""
         return {"speaker_map": self.model_dump(mode="json"), "speaker_map_sha256": self.sha256}
+
+    @classmethod
+    def from_checkpoint(cls, state: dict) -> "SpeakerMap | None":
+        """The map a checkpoint records: top level in exports, the adapter state in engine checkpoints."""
+        found = state.get("speaker_map") or (state.get("adapter") or {}).get("speaker_map")
+        return cls.model_validate(found) if found else None
+
+    def with_mean_row(self, weights: dict, key: str = "spk_emb.weight") -> dict:
+        """Base weights for this adaptation map: the adaptation speaker's row appended to the base's
+        speaker embedding, set to the mean of the trained rows (research/collab/orch-a/10)."""
+        rows = weights[key]
+        if self.adapt_speaker is None or rows.shape[0] != len(self.speakers):
+            raise ValueError(f"need an adaptation map over the base's {rows.shape[0]} rows, got {self.n_rows}")
+        return weights | {key: torch.cat([rows, rows.mean(0, keepdim=True)])}
 
 
 def manifest_speakers(path: str) -> list[str]:

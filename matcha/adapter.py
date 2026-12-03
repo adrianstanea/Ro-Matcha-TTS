@@ -62,10 +62,8 @@ def resolve_init(init_from: str) -> tuple[Path, str]:
 
 
 def base_speaker_map(path: Path) -> SpeakerMap | None:
-    """The speaker map a base recorded: an engine checkpoint (adapter state) or an export; None if none."""
-    state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-    found = state.get("speaker_map") or (state.get("adapter") or {}).get("speaker_map")
-    return SpeakerMap.model_validate(found) if found else None
+    """The speaker map a base recorded (None if none); memory-mapped, so the weights aren't read."""
+    return SpeakerMap.from_checkpoint(torch.load(path, map_location="cpu", weights_only=True, mmap=True))
 
 
 def load_init_weights(model: torch.nn.Module, path: Path, speakers: SpeakerMap | None = None) -> None:
@@ -76,10 +74,7 @@ def load_init_weights(model: torch.nn.Module, path: Path, speakers: SpeakerMap |
     if weights is None:
         raise KeyError(f"{path} has no 'model' or 'state_dict' entry")
     if speakers is not None and speakers.adapt_speaker is not None:
-        rows = weights["spk_emb.weight"]
-        if rows.shape[0] != len(speakers.speakers):
-            raise ValueError(f"base speaker embedding has {rows.shape[0]} rows, its map {len(speakers.speakers)}")
-        weights = weights | {"spk_emb.weight": torch.cat([rows, rows.mean(0, keepdim=True)])}
+        weights = speakers.with_mean_row(weights)
     model.load_state_dict(weights)  # strict: a base from another arm (e.g. n_stress) must fail
 
 
@@ -100,11 +95,22 @@ def _publish(path: Path, obj: Any) -> None:
 
 
 class MatchaAdapter(TrainAdapter):
-    def __init__(self, cfg: MatchaRunConfig, val_dataset=None, collate_fn=None, speakers: SpeakerMap | None = None):
+    def __init__(
+        self,
+        cfg: MatchaRunConfig,
+        val_dataset=None,
+        collate_fn=None,
+        speakers: SpeakerMap | None = None,
+        init: tuple[Path, str] | None = None,
+    ):
+        """``init``: ``resolve_init(cfg.init_from)`` when the caller already resolved it (one resolution
+        per run, so the speaker map and the weights come from the same base file)."""
         if (speakers is None) != (cfg.model.n_spks == 1):
             raise ValueError(f"n_spks={cfg.model.n_spks} needs {'no ' if cfg.model.n_spks == 1 else 'a '}speaker map")
         self.cfg, self.speakers = cfg, speakers
-        self.init_path, self.init_sha256 = resolve_init(cfg.init_from) if cfg.init_from else (None, None)
+        if init is None and cfg.init_from:
+            init = resolve_init(cfg.init_from)
+        self.init_path, self.init_sha256 = init or (None, None)
         for stale in (Path(cfg.engine.run_dir) / "exports").glob(".*.tmp-*"):
             stale.unlink()  # left by a crash mid-export; never a finished export
         self.val_loader = None

@@ -149,3 +149,9 @@ def test_init_from_refuses_the_wrong_arm(tmp_path):
     torch.save({"model": {k: v for k, v in base.items() if k != "spk_emb.weight"}}, plain)
     with pytest.raises(ValueError, match="no speaker map"):
         speaker_map(cfg("experiment=round1_spk", "adapt=bas_10", f"init_from={plain}"))
+
+
+def test_adaptation_may_validate_on_its_own_speaker():  # added after code review (S5c)
+    assert smap(val=(*SPEAKERS, "bas"), adapt="bas").index["bas"] == 16
+    with pytest.raises(ValidationError, match="not in the speaker map"):
+        smap(val=("bas",))

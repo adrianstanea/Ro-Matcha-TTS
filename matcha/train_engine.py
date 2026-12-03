@@ -31,14 +31,15 @@ def load_config(cfg: DictConfig) -> MatchaRunConfig:
     return MatchaRunConfig.model_validate(container)
 
 
-def speaker_map(cfg: MatchaRunConfig) -> SpeakerMap | None:
+def speaker_map(cfg: MatchaRunConfig, init_path: Path | None = None) -> SpeakerMap | None:
     """R1-spk: the frozen speaker map, checked against n_spks and the validation speakers. A base run builds
     it from its training manifest; an adaptation keeps its base's map and appends its one speaker (the mean
     row). A base is refused when it doesn't match the arm: a speaker arm needs a base with a speaker map, the
-    other arms refuse one. None for the arms without speaker ids."""
+    other arms refuse one. None for the arms without speaker ids. ``init_path``: the resolved base file
+    (resolved here from ``cfg.init_from`` when not given)."""
     base_map = None
     if cfg.init_from is not None:
-        base_map = base_speaker_map(resolve_init(cfg.init_from)[0])
+        base_map = base_speaker_map(init_path or resolve_init(cfg.init_from)[0])
         if (base_map is not None) != (cfg.arm in SPEAKER_ARMS):
             what = "has a speaker map (a speaker-id base)" if base_map else "has no speaker map"
             raise ValueError(f"init_from {cfg.init_from} {what}: not a base for arm {cfg.arm}")
@@ -82,10 +83,11 @@ def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = Matcha
         # dynamic length (decoder GroupNorm), which fails to compile on this stack (docs/ROUND1.md 8).
         inductor_config.split_reductions = False
 
-    speakers = speaker_map(cfg)
+    init = resolve_init(cfg.init_from) if cfg.init_from else None
+    speakers = speaker_map(cfg, init[0] if init else None)
     datamodule = build_datamodule(cfg, speakers)
     collate = TextMelBatchCollate(cfg.data.n_spks)
-    adapter = adapter_cls(cfg, val_dataset=datamodule.validset, collate_fn=collate, speakers=speakers)
+    adapter = adapter_cls(cfg, val_dataset=datamodule.validset, collate_fn=collate, speakers=speakers, init=init)
     init_sha256 = adapter.init_sha256
     speaker_state = speakers.state() if speakers else None
     identity = run_identity(
