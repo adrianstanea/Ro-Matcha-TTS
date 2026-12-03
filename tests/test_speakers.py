@@ -23,11 +23,12 @@ import pytest
 import torch
 from pydantic import ValidationError
 
+from ro_tts_data.speakers import SpeakerMap
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from matcha.adapter import MatchaAdapter  # noqa: E402
-from matcha.speakers import SpeakerMap  # noqa: E402
 from matcha.train_engine import load_config, speaker_map  # noqa: E402
 
 SPEAKERS = tuple(f"s{i:02d}" for i in range(16))
@@ -123,7 +124,12 @@ def _base_checkpoint(tmp_path):
 def test_mean_row_adaptation_init(tmp_path):
     path, base = _base_checkpoint(tmp_path)
     c = cfg("experiment=round1_spk", "adapt=bas_10", f"init_from={path}", "model.decoder.num_mid_blocks=1")
-    state = MatchaAdapter(c, speakers=smap(adapt="bas")).build_model().state_dict()
+    adapter = MatchaAdapter(c, speakers=smap(adapt="bas"))
+    base_state = torch.load(path, weights_only=True)
+    adapter.check_init(base_state)  # the engine's init_from hooks (M0-M1): check, then load
+    model = adapter.build_model()
+    adapter.init_weights(model, base_state)
+    state = model.state_dict()
     assert state.keys() == base.keys()
     rows, base_rows = state["spk_emb.weight"], base["spk_emb.weight"]
     assert rows.shape == (17, 64) and base_rows.shape == (16, 64)

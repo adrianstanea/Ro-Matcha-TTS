@@ -1,11 +1,11 @@
 import json
 import random
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any
 
 import numpy as np
-import torch
 import soundfile as sf
+import torch
 from lightning import LightningDataModule
 from torch.utils.data.dataloader import DataLoader
 
@@ -46,7 +46,7 @@ class TextMelDataModule(LightningDataModule):
         stress_mode=None,
         speaker_map=None,
     ):
-        """``speaker_map`` (R1-spk, manifests only): speaker -> id (``matcha.speakers.SpeakerMap.index``),
+        """``speaker_map`` (R1-spk, manifests only): speaker -> id (``ro_tts_data.speakers.SpeakerMap.index``),
         passed by the engine path at instantiation, not set in the Hydra data config."""
         super().__init__()
 
@@ -54,7 +54,7 @@ class TextMelDataModule(LightningDataModule):
         # also ensures init params will be stored in ckpt
         self.save_hyperparameters(logger=False)
 
-    def setup(self, stage: Optional[str] = None):  # pylint: disable=unused-argument
+    def setup(self, stage: str | None = None):  # pylint: disable=unused-argument
         """Load data. Set variables: `self.data_train`, `self.data_val`, `self.data_test`.
 
         This method is called by lightning with both `trainer.fit()` and `trainer.test()`, so be
@@ -105,8 +105,9 @@ class TextMelDataModule(LightningDataModule):
             # come from a private generator so iterator creation never moves the global RNG.
             from ro_tts_train import ResumableBatchSampler  # pylint: disable=import-outside-toplevel
 
-            self.train_sampler = ResumableBatchSampler(len(self.trainset), self.hparams.batch_size,
-                                                       seed=self.hparams.seed or 0, drop_last=True)
+            self.train_sampler = ResumableBatchSampler(
+                len(self.trainset), self.hparams.batch_size, seed=self.hparams.seed or 0, drop_last=True
+            )
             pos = getattr(self, "train_sampler_position", None)
             if pos:
                 self.train_sampler.resume_at(pos["epoch"], pos["consumed"])
@@ -136,10 +137,10 @@ class TextMelDataModule(LightningDataModule):
             pin_memory=self.hparams.pin_memory,
             shuffle=False,
             collate_fn=TextMelBatchCollate(self.hparams.n_spks),
-            drop_last=True
+            drop_last=True,
         )
 
-    def teardown(self, stage: Optional[str] = None):
+    def teardown(self, stage: str | None = None):
         """Clean up after fit or test."""
         pass  # pylint: disable=unnecessary-pass
 
@@ -147,7 +148,7 @@ class TextMelDataModule(LightningDataModule):
         """Extra things to save to checkpoint."""
         return {}
 
-    def load_state_dict(self, state_dict: Dict[str, Any]):
+    def load_state_dict(self, state_dict: dict[str, Any]):
         """Things to do when loading checkpoint."""
         pass  # pylint: disable=unnecessary-pass
 
@@ -176,7 +177,7 @@ class TextMelDataset(torch.utils.data.Dataset):
         # frontend (packages/ro_tts_frontend); `stress_mode` is none | factorised | marks. Legacy
         # `path|text` filelists keep the original cleaner path.
         # R1-spk: with n_spks > 1 a manifest's `speaker` column is mapped through `speaker_ids`
-        # (speaker -> id, matcha.speakers.SpeakerMap.index); an unknown speaker is refused here.
+        # (speaker -> id, ro_tts_data.speakers.SpeakerMap.index); an unknown speaker is refused here.
         self.manifest = str(filelist_path).endswith(".jsonl")
         if self.manifest:
             if (n_spks > 1) != (speaker_ids is not None):
@@ -216,7 +217,9 @@ class TextMelDataset(torch.utils.data.Dataset):
             from ro_tts_frontend import encode  # pylint: disable=import-outside-toplevel
 
             row = filepath_and_text
-            enc = encode(row["phonemes"], row["text"], stress_mode=self.stress_mode, add_blank=self.add_blank, blank_id=0)
+            enc = encode(
+                row["phonemes"], row["text"], stress_mode=self.stress_mode, add_blank=self.add_blank, blank_id=0
+            )
             text = torch.IntTensor(enc.tokens)
             return {
                 "x": text,
@@ -254,7 +257,8 @@ class TextMelDataset(torch.utils.data.Dataset):
 
         except FileNotFoundError as e:
             raise FileNotFoundError(
-                f"Tried loading the durations but durations didn't exist at {dur_loc}, make sure you've generate the durations first using: python matcha/utils/get_durations_from_trained_model.py \n"
+                f"Tried loading the durations but durations didn't exist at {dur_loc}, make sure you've generate the "
+                "durations first using: python matcha/utils/get_durations_from_trained_model.py \n"
             ) from e
 
         assert len(durs) == len(text), f"Length of durations {len(durs)} and text {len(text)} do not match"

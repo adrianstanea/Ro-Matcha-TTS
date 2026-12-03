@@ -11,5 +11,5 @@ engine:
   max_steps: 4000
   save_every: 1000
   log_every: 10
-  validation_every: 40 # divides every export step; validation losses are computed at each call
+  validation_every: 40 # validation losses every 40 steps
   experiment: adapt-matcha

@@ -59,7 +59,7 @@ class DataConfig(_Strict):
     pin_memory: bool
     cleaners: list[Name]
     add_blank: bool
-    n_spks: PosInt = Field(description="1: no speaker input (eigen-voice); > 1: speaker ids (matcha/speakers.py)")
+    n_spks: PosInt = Field(description="1: no speaker input (eigen-voice); > 1: speaker ids (ro_tts_data.speakers)")
     n_fft: Annotated[PosInt, _contract("n_fft")]
     n_feats: Annotated[PosInt, _contract("n_mels")]
     sample_rate: Annotated[PosInt, _contract("sample_rate")]
@@ -173,6 +173,8 @@ class MatchaRunConfig(_Strict):
             "model.use_precomputed_durations vs data.load_durations": (m.use_precomputed_durations, d.load_durations),
             "n_spks (model, data, encoder_params)": (m.n_spks, d.n_spks, m.encoder.encoder_params.n_spks),
             "model.spk_emb_dim vs encoder_params.spk_emb_dim": (m.spk_emb_dim, m.encoder.encoder_params.spk_emb_dim),
+            "init_from vs engine.init_from": (self.init_from, e.init_from),
+            "export_steps vs engine.export_steps": (self.export_steps, e.export_steps),
         }
         for what, values in same.items():
             if len(set(map(repr, values))) != 1:
@@ -186,10 +188,6 @@ class MatchaRunConfig(_Strict):
             raise ValueError("set compile=true instead of engine.compile_targets")
         if (self.adaptation is None) != (self.init_from is None):
             raise ValueError("adaptation runs (adapt=...) need init_from, and init_from needs an adapt config")
-        # steps beyond max_steps are allowed (short smoke runs simply don't reach them)
-        bad = [s for s in self.export_steps if not e.validation_every or s % e.validation_every]
-        if bad:
-            raise ValueError(f"export_steps {bad} aren't multiples of engine.validation_every={e.validation_every}")
         return self
 
     def engine_config(self) -> EngineConfig:
@@ -198,14 +196,14 @@ class MatchaRunConfig(_Strict):
             return self.engine
         return EngineConfig.model_validate(self.engine.model_dump() | {"compile_targets": COMPILE_TARGETS})
 
-    def identity_config(self, init_sha256: str | None, speaker_state: dict | None = None) -> dict:
+    def identity_config(self, speaker_state: dict | None = None) -> dict:
         """What shapes the trajectory besides the engine settings (hashed into the run identity).
-        ``speaker_state`` (speaker arms): the speaker map and its sha256, so another map is another run."""
+        ``speaker_state`` (speaker arms): the speaker map and its sha256, so another map is another run. The
+        initial weights are in the identity as the engine's ``init_from_sha256`` (the weights, not the path
+        spelling); ``export_steps`` don't shape the trajectory (an engine ops field)."""
         return (speaker_state or {}) | {
             "model": self.model.model_dump(mode="json", by_alias=True),
             "data": self.data.model_dump(mode="json", by_alias=True),
             "seed": self.seed,
             "compile": self.compile,
-            "init_sha256": init_sha256,  # the weights, not the path spelling
-            "export_steps": list(self.export_steps),
         }

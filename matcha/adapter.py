@@ -16,82 +16,46 @@ adaptation appends one embedding row, the mean of the base's trained rows, for t
 (research/collab/orch-a/10, "Adaptation protocol"); the speaker map is in the adapter state of every
 checkpoint and in every export.
 
-Validation is losses only (no synthesis). The same hook writes the weights-only exports that adaptation
-runs keep at fixed steps (``export_steps``), because the engine's checkpoint store keeps only the newest
-generations.
+Validation is losses only (no synthesis). The engine owns the rest of the M0-M1 contract (Part C of
+docs/collab/contract/M0-M1-engine-brief.md in the dissertation repo):
+
+- initial weights (``EngineConfig.init_from``): the engine resolves the source (a finished run dir only, its
+  checksum checked), pins it and calls :meth:`MatchaAdapter.check_init` and :meth:`MatchaAdapter.init_weights`
+  before compile and the optimizer;
+- weights-only exports at ``export_steps`` and at the final step, in ``run_dir/exports``, carrying
+  :meth:`MatchaAdapter.export_state` at the top level;
+- validation without compilation (``torch._dynamo`` disabled around :meth:`MatchaAdapter.validate`).
 """
 
 from __future__ import annotations
 
-import json
-import os
-from pathlib import Path
 from typing import Any
 
 import hydra
 import torch
-from ro_tts_train import TrainAdapter, read_status
-from ro_tts_train.identity import file_sha256
 
-from matcha.engine_config import MatchaRunConfig
-from matcha.speakers import SpeakerMap
+from matcha.engine_config import SPEAKER_ARMS, MatchaRunConfig
+from ro_tts_data.mel_contract import CONTRACT_V1, MelNormalisation
+from ro_tts_data.speakers import SpeakerMap
+from ro_tts_train import TrainAdapter
+from ro_tts_train.init_from import weights_of
+
+FRONTEND_NAME = "ro_tts_frontend"
 
 
-def resolve_init(init_from: str) -> tuple[Path, str]:
-    """(file, sha256) of a checkpoint file, or of a *finished* engine run dir's final checkpoint.
+def check_base(cfg: MatchaRunConfig, state: dict) -> SpeakerMap | None:
+    """The speaker-map checks on an ``init_from`` source; returns the map it records.
 
-    A run that is still training (or was stopped) is refused: its newest checkpoint moves and rotates.
+    Refused: a base with the wrong speaker-map presence (a speaker arm needs one, the other arms refuse one)
+    and an adaptation used as a base. :meth:`MatchaAdapter.check_init` adds the weight and arm checks.
     """
-    path = Path(init_from)
-    manifest = path / "checkpoints" / "manifest.json"
-    if path.is_dir():
-        if not manifest.exists():
-            raise FileNotFoundError(f"{path} is neither a checkpoint file nor a run dir with {manifest.name}")
-        state = read_status(path).state if (path / "status.json").exists() else "unknown"
-        if state != "finished":
-            raise ValueError(f"base run {path} is {state}, not finished; pass a checkpoint file to use it anyway")
-        generations = json.loads(manifest.read_text())["generations"]
-        if not generations:
-            raise FileNotFoundError(f"{manifest} lists no checkpoint")
-        gen = generations[-1]
-        path = manifest.parent / gen["file"]
-        if file_sha256(path) != gen["sha256"]:
-            raise ValueError(f"{path} fails its manifest checksum")
-        return path, gen["sha256"]
-    return path, file_sha256(path)
-
-
-def base_speaker_map(path: Path) -> SpeakerMap | None:
-    """The speaker map a base recorded (None if none); memory-mapped, so the weights aren't read."""
-    return SpeakerMap.from_checkpoint(torch.load(path, map_location="cpu", weights_only=True, mmap=True))
-
-
-def load_init_weights(model: torch.nn.Module, path: Path, speakers: SpeakerMap | None = None) -> None:
-    """Weights only, from an engine checkpoint (``model``), a Lightning one (``state_dict``) or an export.
-    With an adaptation speaker, the base's speaker embedding gets the mean of its trained rows appended."""
-    state = torch.load(path, map_location="cpu", weights_only=True)
-    weights = next((state[k] for k in ("model", "state_dict") if k in state), None)
-    if weights is None:
-        raise KeyError(f"{path} has no 'model' or 'state_dict' entry")
-    if speakers is not None and speakers.adapt_speaker is not None:
-        weights = speakers.with_mean_row(weights)
-    model.load_state_dict(weights)  # strict: a base from another arm (e.g. n_stress) must fail
-
-
-def _publish(path: Path, obj: Any) -> None:
-    """torch.save to a temporary file in the same directory, fsync, then rename."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    with open(tmp, "wb") as fh:
-        torch.save(obj, fh)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    base_map = SpeakerMap.from_checkpoint(state)
+    if (base_map is not None) != (cfg.arm in SPEAKER_ARMS):
+        what = "has a speaker map (a speaker-id base)" if base_map else "has no speaker map"
+        raise ValueError(f"init_from {cfg.init_from} {what}: not a base for arm {cfg.arm}")
+    if base_map is not None and base_map.adapt_speaker is not None:
+        raise ValueError(f"init_from {cfg.init_from} is an adaptation of {base_map.adapt_speaker!r}, not a base")
+    return base_map
 
 
 class MatchaAdapter(TrainAdapter):
@@ -101,18 +65,10 @@ class MatchaAdapter(TrainAdapter):
         val_dataset=None,
         collate_fn=None,
         speakers: SpeakerMap | None = None,
-        init: tuple[Path, str] | None = None,
     ):
-        """``init``: ``resolve_init(cfg.init_from)`` when the caller already resolved it (one resolution
-        per run, so the speaker map and the weights come from the same base file)."""
         if (speakers is None) != (cfg.model.n_spks == 1):
             raise ValueError(f"n_spks={cfg.model.n_spks} needs {'no ' if cfg.model.n_spks == 1 else 'a '}speaker map")
         self.cfg, self.speakers = cfg, speakers
-        if init is None and cfg.init_from:
-            init = resolve_init(cfg.init_from)
-        self.init_path, self.init_sha256 = init or (None, None)
-        for stale in (Path(cfg.engine.run_dir) / "exports").glob(".*.tmp-*"):
-            stale.unlink()  # left by a crash mid-export; never a finished export
         self.val_loader = None
         if val_dataset is not None:
             # as TextMelDataModule.val_dataloader, but in-process: a few batches don't pay for worker startup
@@ -129,10 +85,36 @@ class MatchaAdapter(TrainAdapter):
         model_cfg = self.cfg.model.model_dump(by_alias=True)
         if self.speakers is not None:  # one embedding row per id (17 when adapting: the mean row)
             model_cfg["n_spks"] = self.speakers.n_rows
-        model = hydra.utils.instantiate(model_cfg)
-        if self.init_path is not None:
-            load_init_weights(model, self.init_path, self.speakers)
-        return model
+        return hydra.utils.instantiate(model_cfg)
+
+    def check_init(self, state: dict) -> None:
+        """Refuse the engine's ``init_from`` source before anything is pinned (``ro_tts_train.init_from``; the
+        engine itself refuses an unfinished run dir and a failed checksum): the speaker-map checks
+        (:func:`check_base`), the base this run's speaker map was built from, weights that don't load strictly
+        into this arm's model (dry run on the meta device, e.g. n_stress), and a base that records another arm
+        (engine exports carry the resolved config)."""
+        base_map = check_base(self.cfg, state)
+        if self._adapting() and base_map.speakers != self.speakers.speakers:
+            raise ValueError(f"init_from {self.cfg.init_from} has another speaker map than the one this run uses")
+        with torch.device("meta"):
+            shell = self.build_model()
+        shell.load_state_dict(self._base_weights(state), assign=True)  # strict: keys and shapes
+        arm = (state.get("config") or {}).get("arm")
+        if arm is not None and arm != self.cfg.arm:
+            raise ValueError(f"init_from {self.cfg.init_from} was trained for arm {arm}, not {self.cfg.arm}")
+
+    def init_weights(self, model: torch.nn.Module, state: dict) -> None:
+        """Weights only, from an export or engine checkpoint (``model``), a Lightning checkpoint (``state_dict``)
+        or a bare state dict; strict. With an adaptation speaker, the base's speaker embedding gets the mean of
+        its trained rows appended."""
+        model.load_state_dict(self._base_weights(state))
+
+    def _adapting(self) -> bool:
+        return self.speakers is not None and self.speakers.adapt_speaker is not None
+
+    def _base_weights(self, state: dict) -> dict:
+        weights = weights_of(state)
+        return self.speakers.with_mean_row(weights) if self._adapting() else weights
 
     def configure_optimizer(self, model: torch.nn.Module) -> torch.optim.Optimizer:
         out = model.configure_optimizers()
@@ -148,17 +130,28 @@ class MatchaAdapter(TrainAdapter):
         if state != self.state_dict():
             raise RuntimeError("speaker map changed since the checkpoint")
 
+    def export_state(self) -> dict:
+        """Top-level keys of every export (M0-M1 brief, "Export metadata" and "Mel contract"): the speaker map
+        with ``speaker_ids`` and ``n_spks`` (``n_spks: 1`` and no speaker keys without speaker ids), the
+        frontend, the mel contract's sha256 and the mel normalisation (this run's data statistics)."""
+        from ro_tts_frontend import FRONTEND_VERSION  # pylint: disable=import-outside-toplevel
+
+        data = self.cfg.data
+        stats = data.data_statistics
+        speakers = self.speakers.export_state() if self.speakers else {"n_spks": 1}
+        return speakers | {
+            "frontend": {"name": FRONTEND_NAME, "version": FRONTEND_VERSION, "stress_mode": data.stress_mode},
+            "mel_contract_sha256": CONTRACT_V1.sha256,
+            "mel_normalisation": MelNormalisation(kind="mean_std", mean=stats.mel_mean, std=stats.mel_std).model_dump(
+                mode="json"
+            ),
+        }
+
     def training_step(self, model: torch.nn.Module, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
         losses = model.get_losses(batch)
         return sum(losses.values()), losses  # exactly BaseLightningClass.training_step's total
 
     def validate(self, model: torch.nn.Module, step: int) -> dict[str, float] | None:
-        if step in self.cfg.export_steps:
-            weights = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-            _publish(
-                Path(self.cfg.engine.run_dir) / "exports" / f"step-{step:09d}.pt",
-                {"model": weights, "step": step} | self.state_dict(),
-            )
         if self.val_loader is None:
             return None
         from accelerate.utils import send_to_device  # pylint: disable=import-outside-toplevel
@@ -168,16 +161,11 @@ class MatchaAdapter(TrainAdapter):
         torch.manual_seed(self.cfg.seed)
         device = next(model.parameters()).device
         sums: dict[str, Any] = {}
-        # No new compilation here, even when the training forwards are compiled: inference graphs compiled
-        # by validation would join the compile cache, so a run resumed after a validation would pick different
-        # kernels for later training steps than an uninterrupted run. (Training graphs guard on grad mode, so
-        # under no_grad they don't match and these forwards run eagerly. torch.compiler.set_stance isn't in
-        # NGC's 2.6.0a0.)
-        with torch._dynamo.config.patch(disable=True):
-            for batch in self.val_loader:
-                losses = model.get_losses(send_to_device(batch, device))
-                losses["loss"] = sum(losses.values())
-                for k, v in losses.items():
-                    sums[k] = sums.get(k, 0) + v.detach()  # stays on the device: no sync per batch
+        # No compilation here: the engine runs this hook with torch._dynamo disabled (Engine._validate).
+        for batch in self.val_loader:
+            losses = model.get_losses(send_to_device(batch, device))
+            losses["loss"] = sum(losses.values())
+            for k, v in losses.items():
+                sums[k] = sums.get(k, 0) + v.detach()  # stays on the device: no sync per batch
         n = len(self.val_loader)
         return {k: float(v) / n for k, v in sums.items()} if n else None

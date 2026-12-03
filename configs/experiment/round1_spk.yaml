@@ -1,6 +1,6 @@
 # @package _global_
 # R1-spk (ADR 0019 D2, research/collab/orch-a/10): round1 plus speaker ids. n_spks = the 16 SWARA 1.0
-# training speakers; ids are the sorted unique speakers of the training manifest (matcha/speakers.py).
+# training speakers; ids are the sorted unique speakers of the training manifest (ro_tts_data.speakers).
 # The upstream path is unchanged: spks = self.spk_emb(spks) conditions the encoder, proj_m, the duration
 # predictor and the decoder (spk_emb_dim 64, configs/model/matcha.yaml).
 #   python -m matcha.train_engine experiment=round1_spk seed=<s>

@@ -182,7 +182,7 @@ def test_mean_row_adaptation(manifests, controls, tmp_path):
     # step 0: what the adapter builds from the base, before any optimizer step
     from hydra import compose, initialize_config_dir
     from matcha.adapter import MatchaAdapter
-    from matcha.train_engine import build_datamodule, load_config, speaker_map
+    from matcha.train_engine import base_state, build_datamodule, load_config, speaker_map
 
     with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base="1.3"):
         cfg = load_config(
@@ -197,7 +197,10 @@ def test_mean_row_adaptation(manifests, controls, tmp_path):
         )  # fmt: skip
     speakers = speaker_map(cfg)
     assert speakers.n_rows == N_TRAIN_SPK + 1
-    rows = MatchaAdapter(cfg, speakers=speakers).build_model().state_dict()["spk_emb.weight"]
+    adapter = MatchaAdapter(cfg, speakers=speakers)
+    model = adapter.build_model()
+    adapter.init_weights(model, base_state(cfg))  # the engine's init_from hook (M0-M1)
+    rows = model.state_dict()["spk_emb.weight"]
     assert torch.equal(rows[:N_TRAIN_SPK], base_rows.cpu()) and torch.equal(rows[N_TRAIN_SPK], base_rows.cpu().mean(0))
     # every adaptation item is conditioned on the appended row
     ds = build_datamodule(cfg, speakers).trainset

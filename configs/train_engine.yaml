@@ -16,8 +16,8 @@ run_name: ???
 tags: []
 seed: 1234
 compile: false # torch.compile of the encoder and decoder estimator forwards (one fixed setting per model)
-init_from: null # base checkpoint (file or run dir): weights only, fresh optimizer and scheduler
-export_steps: [] # weights-only exports kept at these steps (adaptation), written by the validation hook
+init_from: null # base: a finished run dir (its final export) or a file; weights only, fresh optimizer
+export_steps: [] # extra weights-only exports kept in run_dir/exports (the final step always is; engine.export_steps)
 adaptation: null # adaptation set name, set by the adapt config
 run_root: /store/runs/matcha
 run_label: ${run_name}
@@ -43,6 +43,8 @@ engine: # ro_tts_train.EngineConfig
   compile_dynamic: true
   compile_backend: inductor
   stop_after_step: 0 # test hook: stop as if SIGTERM arrived after this step
+  init_from: ${init_from} # set the top-level key
+  export_steps: ${export_steps} # set the top-level key
   experiment: ${round}-matcha
   run_name: matcha-${run_label}-seed${seed}
 

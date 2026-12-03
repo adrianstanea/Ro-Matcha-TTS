@@ -6,7 +6,9 @@
 
 Hydra composes ``configs/train_engine.yaml``; ``MatchaRunConfig`` validates the resolved config; the engine
 then runs it with exact resume (rerun the same command), MLflow tracking (``MLFLOW_TRACKING_URI``) and
-the run identity. ``matcha/train.py`` (Lightning) is legacy, kept as the porting-gate reference.
+the run identity. ``init_from`` (a finished base run dir, or a file) is the engine's
+(``EngineConfig.init_from``): resolved, pinned into the run dir and loaded before compile and the optimizer.
+``matcha/train.py`` (Lightning) is legacy, kept as the porting-gate reference.
 """
 
 from __future__ import annotations
@@ -18,9 +20,10 @@ import hydra
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from matcha.adapter import MatchaAdapter, base_speaker_map, resolve_init
-from matcha.engine_config import SPEAKER_ARMS, MatchaRunConfig
-from matcha.speakers import SpeakerMap, manifest_speakers
+from matcha.adapter import MatchaAdapter, check_base
+from matcha.engine_config import MatchaRunConfig
+from ro_tts_data.speakers import SpeakerMap, manifest_speakers
+from ro_tts_train.init_from import INIT_FILE, INIT_META, resolve_init
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,20 +34,22 @@ def load_config(cfg: DictConfig) -> MatchaRunConfig:
     return MatchaRunConfig.model_validate(container)
 
 
-def speaker_map(cfg: MatchaRunConfig, init_path: Path | None = None) -> SpeakerMap | None:
+def base_state(cfg: MatchaRunConfig) -> dict:
+    """The ``init_from`` source as the engine will load it, memory-mapped (the weights aren't read): the copy
+    pinned in the run dir once there is one (so a restart doesn't need the base again), else the resolved
+    source (a finished run dir's final export or checkpoint, checksum checked)."""
+    run_dir = Path(cfg.engine.run_dir)
+    path = run_dir / INIT_FILE if (run_dir / INIT_META).exists() else resolve_init(cfg.init_from)[0]
+    return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+
+
+def speaker_map(cfg: MatchaRunConfig) -> SpeakerMap | None:
     """R1-spk: the frozen speaker map, checked against n_spks and the validation speakers. A base run builds
     it from its training manifest; an adaptation keeps its base's map and appends its one speaker (the mean
-    row). A base is refused when it doesn't match the arm: a speaker arm needs a base with a speaker map, the
-    other arms refuse one. None for the arms without speaker ids. ``init_path``: the resolved base file
-    (resolved here from ``cfg.init_from`` when not given)."""
-    base_map = None
-    if cfg.init_from is not None:
-        base_map = base_speaker_map(init_path or resolve_init(cfg.init_from)[0])
-        if (base_map is not None) != (cfg.arm in SPEAKER_ARMS):
-            what = "has a speaker map (a speaker-id base)" if base_map else "has no speaker map"
-            raise ValueError(f"init_from {cfg.init_from} {what}: not a base for arm {cfg.arm}")
-        if base_map is not None and base_map.adapt_speaker is not None:
-            raise ValueError(f"init_from {cfg.init_from} is an adaptation of {base_map.adapt_speaker!r}, not a base")
+    row). A base that doesn't fit the arm is refused here, before any data is read (``check_base``; the
+    adapter's ``check_init`` repeats the checks on the state the engine actually loads). None for the arms
+    without speaker ids."""
+    base_map = check_base(cfg, base_state(cfg)) if cfg.init_from is not None else None
     if cfg.model.n_spks == 1:
         return None
     train = manifest_speakers(cfg.data.train_filelist_path)
@@ -72,9 +77,8 @@ def build_datamodule(cfg: MatchaRunConfig, speakers: SpeakerMap | None):
 
 def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = MatchaAdapter):
     """Data, adapter, identity and the engine (which builds the model: create it before any CUDA work)."""
-    from ro_tts_train import Engine, run_identity  # pylint: disable=import-outside-toplevel
-
     from matcha.data.text_mel_datamodule import TextMelBatchCollate  # pylint: disable=import-outside-toplevel
+    from ro_tts_train import Engine, run_identity  # pylint: disable=import-outside-toplevel
 
     if cfg.compile:
         import torch._inductor.config as inductor_config  # pylint: disable=import-outside-toplevel
@@ -83,23 +87,19 @@ def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = Matcha
         # dynamic length (decoder GroupNorm), which fails to compile on this stack (docs/ROUND1.md 8).
         inductor_config.split_reductions = False
 
-    init = resolve_init(cfg.init_from) if cfg.init_from else None
-    speakers = speaker_map(cfg, init[0] if init else None)
+    speakers = speaker_map(cfg)
     datamodule = build_datamodule(cfg, speakers)
     collate = TextMelBatchCollate(cfg.data.n_spks)
-    adapter = adapter_cls(cfg, val_dataset=datamodule.validset, collate_fn=collate, speakers=speakers, init=init)
-    init_sha256 = adapter.init_sha256
+    adapter = adapter_cls(cfg, val_dataset=datamodule.validset, collate_fn=collate, speakers=speakers)
     speaker_state = speakers.state() if speakers else None
-    identity = run_identity(
-        cfg.identity_config(init_sha256, speaker_state), str(ROOT), cfg.data.train_filelist_path
-    )
+    identity = run_identity(cfg.identity_config(speaker_state), str(ROOT), cfg.data.train_filelist_path)
     tags = {
         "model": "matcha",
         "arm": cfg.arm,
         "seed": cfg.seed,
         "round": cfg.round,
-        "adaptation": cfg.adaptation or "none",
-        "init_sha256": init_sha256 or "none",
+        "adapt": cfg.adaptation or "none",  # the Grad-TTS tag name
+        "init_sha256": "none",  # set below from the engine's pinned init_from
         "umbrella_sha": os.environ.get("RO_TTS_UMBRELLA_SHA", "unknown"),
         "code_commit": identity["code_commit"],
         "train_manifest_sha256": identity["train_manifest_sha256"],
@@ -111,10 +111,20 @@ def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = Matcha
         "trainer": "ro_tts_train.engine",
         "tags": ",".join(cfg.tags),
     }
-    params = cfg.model_dump(mode="json", by_alias=True) | (speaker_state or {})
-    return Engine(
-        cfg.engine_config(), adapter, datamodule.trainset, collate, identity=identity, params=params, tags=tags
+    resolved = cfg.model_dump(mode="json", by_alias=True)
+    params = resolved | (speaker_state or {})
+    engine = Engine(
+        cfg.engine_config(),
+        adapter,
+        datamodule.trainset,
+        collate,
+        identity=identity,
+        params=params,
+        tags=tags,
+        resolved_config=resolved,
     )
+    tags["init_sha256"] = engine.identity.get("init_from_sha256") or "none"  # MLflow opens in fit()
+    return engine
 
 
 @hydra.main(version_base="1.3", config_path="../configs", config_name="train_engine.yaml")

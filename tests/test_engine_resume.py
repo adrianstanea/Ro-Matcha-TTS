@@ -189,7 +189,7 @@ def test_adaptation_starts_from_base_weights(manifest, tmp_path):
 def test_init_weights_are_the_base_checkpoint(manifest, tmp_path):
     from hydra import compose, initialize_config_dir
     from matcha.adapter import MatchaAdapter
-    from matcha.train_engine import load_config
+    from matcha.train_engine import base_state, load_config
 
     base = tmp_path / "base"
     _run(manifest, base, experiment="round1")
@@ -201,5 +201,7 @@ def test_init_weights_are_the_base_checkpoint(manifest, tmp_path):
                            "model.decoder.num_mid_blocks=1"],
             )
         )  # fmt: skip
-    model = MatchaAdapter(cfg).build_model()
+    adapter = MatchaAdapter(cfg)
+    model = adapter.build_model()
+    adapter.init_weights(model, base_state(cfg))  # the engine's init_from hook (M0-M1)
     assert _same(model.state_dict(), _final(base)["model"])
