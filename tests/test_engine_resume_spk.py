@@ -181,7 +181,6 @@ def test_mean_row_adaptation(manifests, controls, tmp_path):
     assert export["model"]["spk_emb.weight"].shape == (N_TRAIN_SPK + 1, 64)
     # step 0: what the adapter builds from the base, before any optimizer step
     from hydra import compose, initialize_config_dir
-
     from matcha.adapter import MatchaAdapter
     from matcha.train_engine import build_datamodule, load_config, speaker_map
 
