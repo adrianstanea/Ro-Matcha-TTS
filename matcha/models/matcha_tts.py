@@ -20,6 +20,26 @@ from matcha.utils.model import (
 log = utils.get_pylogger(__name__)
 
 
+def mas_log_prior(mu_x, y, n_feats):
+    """Gaussian log-likelihood of every mel frame under every text token's mean, the MAS score.
+
+    mu_x: (B, C_mel, T_text); y: (B, C_mel, T_mel); returns (B, T_text, T_mel), fp32.
+
+    fp32 island (audit C2): under CUDA fp16 autocast the two matmuls ran in fp16, so ``y_square`` and
+    ``y_mu_double`` were rounded to fp16 (the sum was fp32 only by type promotion with ``mu_square``) and
+    near-tied alignment paths could flip. Autocast is off here and the inputs are fp32. In fp32 the ops, their
+    order and the values are unchanged (``.float()`` of an fp32 tensor returns it as is).
+    """
+    with torch.autocast(device_type=mu_x.device.type, enabled=False):
+        mu_x, y = mu_x.float(), y.float()
+        const = -0.5 * math.log(2 * math.pi) * n_feats
+        factor = -0.5 * torch.ones(mu_x.shape, dtype=mu_x.dtype, device=mu_x.device)
+        y_square = torch.matmul(factor.transpose(1, 2), y**2)
+        y_mu_double = torch.matmul(2.0 * (factor * mu_x).transpose(1, 2), y)
+        mu_square = torch.sum(factor * (mu_x**2), 1).unsqueeze(-1)
+        return y_square - y_mu_double + mu_square + const
+
+
 class MatchaTTS(BaseLightningClass):  # 🍵
     def __init__(
         self,
@@ -155,7 +175,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
     def forward(self, x, x_lengths, y, y_lengths, spks=None, out_size=None, cond=None, durations=None, stress=None):
         """
         Computes 3 losses:
-            1. duration loss: loss between predicted token durations and those extracted by Monotonic Alignment Search (MAS).
+            1. duration loss: loss between predicted token durations and those extracted by Monotonic Alignment
+               Search (MAS).
             2. prior loss: loss between mel-spectrogram and encoder outputs.
             3. flow matching loss: loss between mel-spectrogram and decoder outputs.
 
@@ -168,7 +189,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
                 shape: (batch_size, n_feats, max_mel_length)
             y_lengths (torch.Tensor): lengths of mel-spectrograms in batch.
                 shape: (batch_size,)
-            out_size (int, optional): length (in mel's sampling rate) of segment to cut, on which decoder will be trained.
+            out_size (int, optional): length (in mel's sampling rate) of segment to cut, on which decoder will be
+                trained.
                 Should be divisible by 2^{num of UNet downsamplings}. Needed to increase batch size.
             spks (torch.Tensor, optional): speaker ids.
                 shape: (batch_size,)
@@ -189,13 +211,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         else:
             # Use MAS to find most likely alignment `attn` between text and mel-spectrogram
             with torch.no_grad():
-                const = -0.5 * math.log(2 * math.pi) * self.n_feats
-                factor = -0.5 * torch.ones(mu_x.shape, dtype=mu_x.dtype, device=mu_x.device)
-                y_square = torch.matmul(factor.transpose(1, 2), y**2)
-                y_mu_double = torch.matmul(2.0 * (factor * mu_x).transpose(1, 2), y)
-                mu_square = torch.sum(factor * (mu_x**2), 1).unsqueeze(-1)
-                log_prior = y_square - y_mu_double + mu_square + const
-
+                log_prior = mas_log_prior(mu_x, y, self.n_feats)
                 attn = monotonic_align.maximum_path(log_prior, attn_mask.squeeze(1))
                 attn = attn.detach()  # b, t_text, T_mel
 
@@ -207,9 +223,10 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         # Cut a small segment of mel-spectrogram in order to increase batch size
         #   - "Hack" taken from Grad-TTS, in case of Grad-TTS, we cannot train batch size 32 on a 24GB GPU without it
         #   - Do not need this hack for Matcha-TTS, but it works with it as well
+        # Audit C3b: no change; this crop is dead code for the Round arms (configs/model/matcha.yaml out_size: null).
         if not isinstance(out_size, type(None)):
             max_offset = (y_lengths - out_size).clamp(0)
-            offset_ranges = list(zip([0] * max_offset.shape[0], max_offset.cpu().numpy()))
+            offset_ranges = list(zip([0] * max_offset.shape[0], max_offset.cpu().numpy(), strict=False))
             out_offset = torch.LongTensor(
                 [torch.tensor(random.choice(range(start, end)) if end > start else 0) for start, end in offset_ranges]
             ).to(y_lengths)
@@ -217,7 +234,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             y_cut = torch.zeros(y.shape[0], self.n_feats, out_size, dtype=y.dtype, device=y.device)
 
             y_cut_lengths = []
-            for i, (y_, out_offset_) in enumerate(zip(y, out_offset)):
+            for i, (y_, out_offset_) in enumerate(zip(y, out_offset, strict=False)):
                 y_cut_length = out_size + (y_lengths[i] - out_size).clamp(None, 0)
                 y_cut_lengths.append(y_cut_length)
                 cut_lower, cut_upper = out_offset_, out_offset_ + y_cut_length

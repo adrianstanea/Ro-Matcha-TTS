@@ -112,7 +112,11 @@ class BASECFM(torch.nn.Module, ABC):
         y = (1 - (1 - self.sigma_min) * t) * z + t * x1
         u = x1 - (1 - self.sigma_min) * z
 
-        loss = F.mse_loss(self.estimator(y, mask, mu, t.squeeze(), spks), u, reduction="sum") / (
+        # Audit C3a: the estimator's output is masked (Decoder returns output * mask) but u was not, so padded
+        # frames added sum(u**2) there, a parameter-independent term: it inflated the logged loss but not the
+        # gradients. Masking u removes it from the loss; gradients and updates are unchanged
+        # (tests/test_numerics_audit.py).
+        loss = F.mse_loss(self.estimator(y, mask, mu, t.squeeze(), spks), u * mask, reduction="sum") / (
             torch.sum(mask) * u.shape[1]
         )
         return loss, y

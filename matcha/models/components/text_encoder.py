@@ -22,15 +22,22 @@ class LayerNorm(nn.Module):
         self.beta = torch.nn.Parameter(torch.zeros(channels))
 
     def forward(self, x):
-        n_dims = len(x.shape)
-        mean = torch.mean(x, 1, keepdim=True)
-        variance = torch.mean((x - mean) ** 2, 1, keepdim=True)
+        # fp32 island (audit C2): under CUDA fp16 autocast an fp16 input gave an fp16 mean and fp16 x - mean;
+        # now the statistics and the affine are computed in fp32. In fp32 the ops, their order and the values
+        # are unchanged (.float() and .to() of an fp32 tensor return it as is). The output keeps the dtype the
+        # old code produced: fp32 under autocast (rsqrt autocasts to fp32), the input's dtype otherwise.
+        out_dtype = torch.promote_types(x.dtype, self.gamma.dtype)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x = x.float()
+            n_dims = len(x.shape)
+            mean = torch.mean(x, 1, keepdim=True)
+            variance = torch.mean((x - mean) ** 2, 1, keepdim=True)
 
-        x = (x - mean) * torch.rsqrt(variance + self.eps)
+            x = (x - mean) * torch.rsqrt(variance + self.eps)
 
-        shape = [1, -1] + [1] * (n_dims - 2)
-        x = x * self.gamma.view(*shape) + self.beta.view(*shape)
-        return x
+            shape = [1, -1] + [1] * (n_dims - 2)
+            x = x * self.gamma.float().view(*shape) + self.beta.float().view(*shape)
+        return x.to(out_dtype)
 
 
 class ConvReluNorm(nn.Module):
@@ -153,7 +160,8 @@ class RotaryPositionalEmbeddings(nn.Module):
         # $\frac{d}{2}$
         d_2 = self.d // 2
 
-        # Calculate $[-x^{(\frac{d}{2} + 1)}, -x^{(\frac{d}{2} + 2)}, ..., -x^{(d)}, x^{(1)}, x^{(2)}, ..., x^{(\frac{d}{2})}]$
+        # Calculate $[-x^{(\frac{d}{2} + 1)}, -x^{(\frac{d}{2} + 2)}, ..., -x^{(d)},
+        #             x^{(1)}, x^{(2)}, ..., x^{(\frac{d}{2})}]$
         return torch.cat([-x[:, :, :, d_2:], x[:, :, :, :d_2]], dim=-1)
 
     def forward(self, x: torch.Tensor):

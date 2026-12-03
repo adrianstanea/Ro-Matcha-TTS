@@ -9,7 +9,9 @@ annotations at class creation.
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+from ro_tts_data.mel_contract import CONTRACT_V1
 from ro_tts_train import EngineConfig
 
 PosInt = Annotated[int, Field(ge=1)]
@@ -21,6 +23,19 @@ Manifest = Annotated[str, Field(pattern=r"\.jsonl$", description="frozen JSONL m
 COMPILE_TARGETS = ("encoder", "decoder.estimator")
 # Arms that condition on speaker ids (n_spks > 1): R1-spk, ADR 0019 D2, research/collab/orch-a/10.
 SPEAKER_ARMS = frozenset({"round1_spk"})
+
+
+def _contract(field: str):
+    """Audit C5: the value must equal ``CONTRACT_V1.<field>`` (22,050 Hz, 80 bands, 1024/256/1024, 0-8 kHz), so a
+    config drifted from the shared mel contract is refused before any mel is computed or exported."""
+    expected = getattr(CONTRACT_V1, field)
+
+    def check(value):
+        if value != expected:
+            raise ValueError(f"mel contract {CONTRACT_V1.version} needs {field}={expected}, got {value}")
+        return value
+
+    return AfterValidator(check)
 
 
 class _Strict(BaseModel):
@@ -45,13 +60,13 @@ class DataConfig(_Strict):
     cleaners: list[Name]
     add_blank: bool
     n_spks: PosInt = Field(description="1: no speaker input (eigen-voice); > 1: speaker ids (matcha/speakers.py)")
-    n_fft: PosInt
-    n_feats: PosInt
-    sample_rate: PosInt
-    hop_length: PosInt
-    win_length: PosInt
-    f_min: Annotated[float, Field(ge=0)]
-    f_max: Annotated[float, Field(gt=0)]
+    n_fft: Annotated[PosInt, _contract("n_fft")]
+    n_feats: Annotated[PosInt, _contract("n_mels")]
+    sample_rate: Annotated[PosInt, _contract("sample_rate")]
+    hop_length: Annotated[PosInt, _contract("hop_length")]
+    win_length: Annotated[PosInt, _contract("win_length")]
+    f_min: Annotated[float, Field(ge=0), _contract("fmin")]
+    f_max: Annotated[float, Field(gt=0), _contract("fmax")]
     data_statistics: MelStats
     seed: NonNegInt
     load_durations: bool
