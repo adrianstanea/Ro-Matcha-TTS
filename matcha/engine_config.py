@@ -154,8 +154,6 @@ class MatchaRunConfig(_Strict):
     tags: list[Name]
     seed: NonNegInt
     compile: bool
-    init_from: Name | None
-    export_steps: tuple[PosInt, ...]
     adaptation: Name | None
     data: DataConfig
     model: ModelConfig
@@ -173,8 +171,6 @@ class MatchaRunConfig(_Strict):
             "model.use_precomputed_durations vs data.load_durations": (m.use_precomputed_durations, d.load_durations),
             "n_spks (model, data, encoder_params)": (m.n_spks, d.n_spks, m.encoder.encoder_params.n_spks),
             "model.spk_emb_dim vs encoder_params.spk_emb_dim": (m.spk_emb_dim, m.encoder.encoder_params.spk_emb_dim),
-            "init_from vs engine.init_from": (self.init_from, e.init_from),
-            "export_steps vs engine.export_steps": (self.export_steps, e.export_steps),
         }
         for what, values in same.items():
             if len(set(map(repr, values))) != 1:
@@ -186,8 +182,8 @@ class MatchaRunConfig(_Strict):
             raise ValueError(f"model.n_stress={m.n_stress} doesn't match data.stress_mode={d.stress_mode}")
         if e.compile_targets:
             raise ValueError("set compile=true instead of engine.compile_targets")
-        if (self.adaptation is None) != (self.init_from is None):
-            raise ValueError("adaptation runs (adapt=...) need init_from, and init_from needs an adapt config")
+        if (self.adaptation is None) != (e.init_from is None):
+            raise ValueError("adaptation runs (adapt=...) need engine.init_from, and it needs an adapt config")
         return self
 
     def engine_config(self) -> EngineConfig:

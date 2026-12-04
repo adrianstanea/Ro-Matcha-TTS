@@ -1,6 +1,8 @@
 # Matcha-TTS on the shared accelerate engine (ADR 0017): every Round arm trains through this config.
 #   python -m matcha.train_engine experiment=<arm> seed=<s>                                 # base model
-#   python -m matcha.train_engine experiment=<arm> adapt=bas_10 init_from=<base run dir> seed=<s>
+#   python -m matcha.train_engine experiment=<arm> adapt=bas_10 engine.init_from=<base run dir> seed=<s>
+# Run-level overrides use the same keys as Grad-TTS (packages/ro_tts_train/README.md): seed, adapt, engine.run_dir,
+# engine.run_uid, engine.max_steps, engine.max_gpu_hours, engine.export_steps, engine.init_from, engine.init_from_sha256.
 # The resolved config is validated by matcha.engine_config.MatchaRunConfig (unknown keys are errors).
 # The legacy Lightning path (matcha/train.py, configs/train.yaml) is kept only as the porting-gate reference.
 defaults:
@@ -16,8 +18,6 @@ run_name: ???
 tags: []
 seed: 1234
 compile: false # torch.compile of the encoder and decoder estimator forwards (one fixed setting per model)
-init_from: null # base: a finished run dir (its final export) or a file; weights only, fresh optimizer
-export_steps: [] # extra weights-only exports kept in run_dir/exports (the final step always is; engine.export_steps)
 adaptation: null # adaptation set name, set by the adapt config
 run_root: /store/runs/matcha
 run_label: ${run_name}
@@ -43,8 +43,10 @@ engine: # ro_tts_train.EngineConfig
   compile_dynamic: true
   compile_backend: inductor
   stop_after_step: 0 # test hook: stop as if SIGTERM arrived after this step
-  init_from: ${init_from} # set the top-level key
-  export_steps: ${export_steps} # set the top-level key
+  max_gpu_hours: null # budget stop (reason "budget") once the accounted GPU time reaches it
+  init_from: null # base: a finished run dir (its final export) or a file; weights only, fresh optimizer
+  init_from_sha256: null # expected sha256 of the init_from weights (a run dir: of its final export or checkpoint)
+  export_steps: [] # extra weights-only exports kept in run_dir/exports (the final step always is)
   experiment: ${round}-matcha
   run_name: matcha-${run_label}-seed${seed}
 

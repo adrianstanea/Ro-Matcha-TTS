@@ -2,8 +2,10 @@
 
 CRITERIA (fixed before the first run):
 
-- Config: ``engine.init_from`` and ``engine.export_steps`` follow the top-level ``init_from`` and
-  ``export_steps``; a run config where they differ is refused.
+- Config (unify-keys, 2026-12-04): ``engine.init_from`` and ``engine.export_steps`` are the only spelling (the
+  top-level keys are gone, so ``init_from=`` is refused); the adaptation sets default ``engine.export_steps``
+  to 120/400/1000/4000; ``engine.init_from`` is set exactly when ``adapt`` is; every run-level override the
+  evaluation lane uses (the same keys as Grad-TTS) applies without ``+``, ``engine.init_from_sha256`` included.
 - ``export_state()``: the default arms carry ``n_spks: 1`` and no speaker keys; a speaker arm carries
   ``SpeakerMap.export_state()`` (adaptation: the adaptation speaker as the last id, ``n_spks`` = rows);
   every arm carries ``frontend`` {name, version, stress_mode}, ``mel_contract_sha256 == CONTRACT_V1.sha256``
@@ -62,15 +64,43 @@ def roundtrip(obj):
     return torch.load(buf, weights_only=True)
 
 
-def test_engine_init_from_and_export_steps_follow_the_top_level(tmp_path):
-    c = cfg("experiment=round1", "adapt=bas_10", f"init_from={tmp_path / 'base.pt'}")
-    assert c.engine.init_from == c.init_from == str(tmp_path / "base.pt")
-    assert c.engine.export_steps == c.export_steps == (120, 400, 1000, 4000)
-    assert cfg("experiment=round1").engine.init_from is None
-    with pytest.raises(ValidationError, match=r"export_steps vs engine\.export_steps"):
-        cfg("experiment=round1", "engine.export_steps=[5]")
-    with pytest.raises(ValidationError, match=r"init_from vs engine\.init_from"):
-        cfg("experiment=round1", "adapt=bas_10", "init_from=/a.pt", "engine.init_from=/b.pt")
+def test_engine_init_from_and_export_steps_are_the_only_spelling(tmp_path):
+    from hydra.errors import ConfigCompositionException
+
+    c = cfg("experiment=round1", "adapt=bas_10", f"engine.init_from={tmp_path / 'base.pt'}")
+    assert c.engine.init_from == str(tmp_path / "base.pt") and c.engine.init_from_sha256 is None
+    assert c.engine.export_steps == (120, 400, 1000, 4000)
+    base = cfg("experiment=round1")
+    assert base.engine.init_from is None and base.engine.export_steps == ()
+    assert cfg("experiment=round1", "engine.export_steps=[5]").engine.export_steps == (5,)
+    for old in ("init_from=/a.pt", "export_steps=[5]"):  # the top-level keys are gone
+        with pytest.raises(ConfigCompositionException):
+            cfg("experiment=round1", "adapt=bas_10", "engine.init_from=/b.pt", old)
+    assert {"init_from", "export_steps"}.isdisjoint(type(c).model_fields)
+
+
+@pytest.mark.parametrize("overrides", [["engine.init_from=/a.pt"], ["adapt=bas_10"]], ids=["no-adapt", "no-init"])
+def test_init_from_exactly_with_an_adaptation_set(overrides):
+    with pytest.raises(ValidationError, match=r"need engine\.init_from"):
+        cfg("experiment=round1", *overrides)
+
+
+def test_run_level_overrides_need_no_plus(tmp_path):
+    """The keys the evaluation lane writes on the command line, spelled as for Grad-TTS."""
+    digest = "0123456789abcdef" * 4
+    c = cfg(
+        "experiment=round1", "seed=7", "adapt=sgs_10", f"engine.run_dir={tmp_path / 'run'}",
+        "engine.run_uid=matcha-x-seed7", "engine.max_steps=400", "engine.max_gpu_hours=2.5",
+        "engine.export_steps=[120,400]", f"engine.init_from={tmp_path / 'base'}", f"engine.init_from_sha256={digest}",
+    )  # fmt: skip
+    e = c.engine
+    assert (c.seed, e.seed, c.adaptation) == (7, 7, "sgs_10")
+    assert (e.run_dir, e.run_uid) == (str(tmp_path / "run"), "matcha-x-seed7")
+    assert (e.max_steps, e.max_gpu_hours, e.export_steps) == (400, 2.5, (120, 400))
+    assert (e.init_from, e.init_from_sha256) == (str(tmp_path / "base"), digest)
+    assert c.engine_config().init_from_sha256 == digest and not c.compile
+    with pytest.raises(ValidationError, match="init_from_sha256"):
+        cfg("experiment=round1", "adapt=sgs_10", "engine.init_from=/a.pt", "engine.init_from_sha256=abc")
 
 
 @pytest.mark.parametrize("arm, stress", [("round1", "none"), ("round1_marks", "marks"), ("round2_s2", "factorised")])
@@ -116,14 +146,14 @@ def spk_base():
 
 
 def test_check_init_accepts_a_matching_base(plain_base, spk_base, tmp_path):
-    adapt = ["adapt=bas_10", f"init_from={tmp_path / 'base.pt'}", SMALL]
+    adapt = ["adapt=bas_10", f"engine.init_from={tmp_path / 'base.pt'}", SMALL]
     MatchaAdapter(cfg("experiment=round1", *adapt)).check_init(plain_base)
     MatchaAdapter(cfg("experiment=round1", *adapt)).check_init(plain_base | {"config": {"arm": "round1"}})
     MatchaAdapter(cfg("experiment=round1_spk", *adapt), speakers=smap("bas")).check_init(spk_base)
 
 
 def test_check_init_refusals(plain_base, spk_base, tmp_path):
-    adapt = ["adapt=bas_10", f"init_from={tmp_path / 'base.pt'}", SMALL]
+    adapt = ["adapt=bas_10", f"engine.init_from={tmp_path / 'base.pt'}", SMALL]
     plain = MatchaAdapter(cfg("experiment=round1", *adapt))
     with pytest.raises(ValueError, match="trained for arm round1_marks, not round1"):
         plain.check_init(plain_base | {"config": {"arm": "round1_marks"}})

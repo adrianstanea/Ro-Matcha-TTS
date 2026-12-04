@@ -123,7 +123,7 @@ def _base_checkpoint(tmp_path):
 
 def test_mean_row_adaptation_init(tmp_path):
     path, base = _base_checkpoint(tmp_path)
-    c = cfg("experiment=round1_spk", "adapt=bas_10", f"init_from={path}", "model.decoder.num_mid_blocks=1")
+    c = cfg("experiment=round1_spk", "adapt=bas_10", f"engine.init_from={path}", "model.decoder.num_mid_blocks=1")
     adapter = MatchaAdapter(c, speakers=smap(adapt="bas"))
     base_state = torch.load(path, weights_only=True)
     adapter.check_init(base_state)  # the engine's init_from hooks (M0-M1): check, then load
@@ -150,11 +150,11 @@ def test_resume_refuses_another_map():
 def test_init_from_refuses_the_wrong_arm(tmp_path):
     path, base = _base_checkpoint(tmp_path)
     with pytest.raises(ValueError, match="speaker map"):
-        speaker_map(cfg("experiment=round1", "adapt=bas_10", f"init_from={path}"))
+        speaker_map(cfg("experiment=round1", "adapt=bas_10", f"engine.init_from={path}"))
     plain = tmp_path / "plain.pt"
     torch.save({"model": {k: v for k, v in base.items() if k != "spk_emb.weight"}}, plain)
     with pytest.raises(ValueError, match="no speaker map"):
-        speaker_map(cfg("experiment=round1_spk", "adapt=bas_10", f"init_from={plain}"))
+        speaker_map(cfg("experiment=round1_spk", "adapt=bas_10", f"engine.init_from={plain}"))
 
 
 def test_adaptation_may_validate_on_its_own_speaker():  # added after code review (S5c)

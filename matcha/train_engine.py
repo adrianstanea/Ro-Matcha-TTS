@@ -2,12 +2,15 @@
 
     python -m matcha.train_engine experiment=round1 seed=1
     python -m matcha.train_engine experiment=round1 adapt=bas_10 \
-        init_from=/store/runs/matcha/round1-baseline/seed-1 seed=1
+        engine.init_from=/store/runs/matcha/round1-baseline/seed-1 seed=1
 
 Hydra composes ``configs/train_engine.yaml``; ``MatchaRunConfig`` validates the resolved config; the engine
 then runs it with exact resume (rerun the same command), MLflow tracking (``MLFLOW_TRACKING_URI``) and
-the run identity. ``init_from`` (a finished base run dir, or a file) is the engine's
-(``EngineConfig.init_from``): resolved, pinned into the run dir and loaded before compile and the optimizer.
+the run identity. ``engine.init_from`` (a finished base run dir, or a file; ``EngineConfig.init_from``) is
+resolved, pinned into the run dir and loaded by the engine before compile and the optimizer;
+``engine.init_from_sha256`` optionally names the weights expected there. The run-level overrides are the
+same keys as Grad-TTS's: ``seed``, ``adapt``, ``engine.run_dir``, ``engine.run_uid``, ``engine.max_steps``,
+``engine.max_gpu_hours``, ``engine.export_steps``, ``engine.init_from``, ``engine.init_from_sha256``.
 ``matcha/train.py`` (Lightning) is legacy, kept as the porting-gate reference.
 """
 
@@ -39,7 +42,7 @@ def base_state(cfg: MatchaRunConfig) -> dict:
     pinned in the run dir once there is one (so a restart doesn't need the base again), else the resolved
     source (a finished run dir's final export or checkpoint, checksum checked)."""
     run_dir = Path(cfg.engine.run_dir)
-    path = run_dir / INIT_FILE if (run_dir / INIT_META).exists() else resolve_init(cfg.init_from)[0]
+    path = run_dir / INIT_FILE if (run_dir / INIT_META).exists() else resolve_init(cfg.engine.init_from)[0]
     return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
 
 
@@ -49,7 +52,7 @@ def speaker_map(cfg: MatchaRunConfig) -> SpeakerMap | None:
     row). A base that doesn't fit the arm is refused here, before any data is read (``check_base``; the
     adapter's ``check_init`` repeats the checks on the state the engine actually loads). None for the arms
     without speaker ids."""
-    base_map = check_base(cfg, base_state(cfg)) if cfg.init_from is not None else None
+    base_map = check_base(cfg, base_state(cfg)) if cfg.engine.init_from is not None else None
     if cfg.model.n_spks == 1:
         return None
     train = manifest_speakers(cfg.data.train_filelist_path)

@@ -52,9 +52,9 @@ def check_base(cfg: MatchaRunConfig, state: dict) -> SpeakerMap | None:
     base_map = SpeakerMap.from_checkpoint(state)
     if (base_map is not None) != (cfg.arm in SPEAKER_ARMS):
         what = "has a speaker map (a speaker-id base)" if base_map else "has no speaker map"
-        raise ValueError(f"init_from {cfg.init_from} {what}: not a base for arm {cfg.arm}")
+        raise ValueError(f"init_from {cfg.engine.init_from} {what}: not a base for arm {cfg.arm}")
     if base_map is not None and base_map.adapt_speaker is not None:
-        raise ValueError(f"init_from {cfg.init_from} is an adaptation of {base_map.adapt_speaker!r}, not a base")
+        raise ValueError(f"init_from {cfg.engine.init_from} is an adaptation of {base_map.adapt_speaker!r}, not a base")
     return base_map
 
 
@@ -95,13 +95,13 @@ class MatchaAdapter(TrainAdapter):
         (engine exports carry the resolved config)."""
         base_map = check_base(self.cfg, state)
         if self._adapting() and base_map.speakers != self.speakers.speakers:
-            raise ValueError(f"init_from {self.cfg.init_from} has another speaker map than the one this run uses")
+            raise ValueError(f"init_from {self.cfg.engine.init_from} has another speaker map than this run uses")
         with torch.device("meta"):
             shell = self.build_model()
         shell.load_state_dict(self._base_weights(state), assign=True)  # strict: keys and shapes
         arm = (state.get("config") or {}).get("arm")
         if arm is not None and arm != self.cfg.arm:
-            raise ValueError(f"init_from {self.cfg.init_from} was trained for arm {arm}, not {self.cfg.arm}")
+            raise ValueError(f"init_from {self.cfg.engine.init_from} was trained for arm {arm}, not {self.cfg.arm}")
 
     def init_weights(self, model: torch.nn.Module, state: dict) -> None:
         """Weights only, from an export or engine checkpoint (``model``), a Lightning checkpoint (``state_dict``)

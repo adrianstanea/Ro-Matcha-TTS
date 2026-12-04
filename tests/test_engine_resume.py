@@ -168,7 +168,7 @@ def test_adaptation_starts_from_base_weights(manifest, tmp_path):
     base = tmp_path / "base"
     _run(manifest, base, experiment="round1")
     adapt = tmp_path / "adapt"
-    extra = ["adapt=bas_10", f"init_from={_dir(base)}", "export_steps=[2,4]"]
+    extra = ["adapt=bas_10", f"engine.init_from={_dir(base)}", "engine.export_steps=[2,4]"]
     _run(manifest, adapt, *extra, experiment="round1", steps=4, val_every=2)
     final = _final(adapt, 4)
     # Adam restarted at 0, not at the base's 8 (a GradScaler-skipped fp16 step doesn't count)
@@ -179,7 +179,7 @@ def test_adaptation_starts_from_base_weights(manifest, tmp_path):
     # a base from another arm (n_stress) is refused, and so is an unfinished base run
     stopped = tmp_path / "stopped"
     _run(manifest, stopped, "engine.stop_after_step=2", experiment="round1")
-    res = _run(manifest, tmp_path / "early", "adapt=bas_10", f"init_from={_dir(stopped)}", experiment="round1",
+    res = _run(manifest, tmp_path / "early", "adapt=bas_10", f"engine.init_from={_dir(stopped)}", experiment="round1",
                steps=4, val_every=2, check=False)  # fmt: skip
     assert res.returncode != 0 and "is stopped, not finished" in res.stderr
     res = _run(manifest, tmp_path / "bad", *extra, experiment="round2_s2", steps=4, val_every=2, check=False)
@@ -197,7 +197,7 @@ def test_init_weights_are_the_base_checkpoint(manifest, tmp_path):
         cfg = load_config(
             compose(
                 "train_engine.yaml",
-                overrides=["experiment=round1", "adapt=bas_10", f"init_from={_dir(base)}",
+                overrides=["experiment=round1", "adapt=bas_10", f"engine.init_from={_dir(base)}",
                            "model.decoder.num_mid_blocks=1"],
             )
         )  # fmt: skip

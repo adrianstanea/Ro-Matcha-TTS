@@ -171,7 +171,7 @@ def test_resume_refuses_a_changed_map(manifests, tmp_path):
 
 def test_mean_row_adaptation(manifests, controls, tmp_path):
     base_rows = _final(controls[0])["model"]["spk_emb.weight"]
-    extra = ["adapt=bas_10", f"init_from={_dir(controls[0])}", "export_steps=[2]"]
+    extra = ["adapt=bas_10", f"engine.init_from={_dir(controls[0])}", "engine.export_steps=[2]"]
     adapt = tmp_path / "adapt"
     _run(manifests / "adapt.jsonl", adapt, *extra, "data.batch_size=4", valid=manifests / "train.jsonl",
          steps=3, val_every=2)  # fmt: skip
@@ -211,7 +211,7 @@ def test_mean_row_adaptation(manifests, controls, tmp_path):
     assert res.returncode != 0 and "speaker map" in res.stderr
     plain = tmp_path / "plain.pt"
     torch.save({"model": {k: v for k, v in _final(controls[0])["model"].items() if k != "spk_emb.weight"}}, plain)
-    res = _run(manifests / "adapt.jsonl", tmp_path / "wrong2", "adapt=bas_10", f"init_from={plain}",
+    res = _run(manifests / "adapt.jsonl", tmp_path / "wrong2", "adapt=bas_10", f"engine.init_from={plain}",
                valid=manifests / "train.jsonl", steps=3, val_every=2, check=False)  # fmt: skip
     assert res.returncode != 0 and "no speaker map" in res.stderr
 
