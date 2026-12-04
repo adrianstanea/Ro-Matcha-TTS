@@ -5,9 +5,13 @@ vectors z-scored over all words of the fixture and cast to fp16, in an in-memory
 for the data path and E1). B0 = ``experiment=round1_spk``; B1 = ``experiment=h31_b1`` (``dim: 768``).
 
 - **P1, zero-init B1 = B0 at step 0.**
-  - Built after the same ``set_seed``: B1's ``state_dict`` is B0's, same order and bytes, followed by exactly two
-    new entries ``encoder.word_proj_mu`` and ``encoder.word_proj_dp``, both zero, shape (256, 768); 393,216 new
-    parameters; the global RNG state after building is the same (the projections draw nothing).
+  - Built after the same ``set_seed``: B1's ``state_dict`` is B0's (same bytes, and B0's key order once the new
+    keys are removed) plus exactly two new entries ``encoder.word_proj_mu`` and ``encoder.word_proj_dp``, both
+    zero, shape (256, 768); 393,216 new parameters; the global RNG state after building is the same (the
+    projections draw nothing).
+    *Amended after the first run (2026-12-04):* the criterion first said the two entries come last. A module's
+    own parameters precede its submodules' in ``state_dict``, so they come first among the ``encoder.`` keys;
+    the key order has no numerical effect (strict loading is by name), so only the order of B0's keys is kept.
   - Train mode, the same batch and global seed, feature dropout 0: the three losses, every shared gradient and
     the RNG state afterwards are bitwise equal to B0's (``torch.equal``).
   - With the pre-registered feature dropout 0.1 the dropout mask draws from the global RNG (accepted by
@@ -212,8 +216,8 @@ def test_p1_zero_init_b1_is_b0_plus_two_zero_matrices():
     m0, rng0 = b0()
     m1, rng1 = b1()
     s0, s1 = m0.state_dict(), m1.state_dict()
-    assert list(s1)[: len(s0)] == list(s0)
-    assert list(s1)[len(s0) :] == ["encoder.word_proj_mu", "encoder.word_proj_dp"]
+    new = ["encoder.word_proj_mu", "encoder.word_proj_dp"]
+    assert [k for k in s1 if k not in new] == list(s0) and sorted(set(s1) - set(s0)) == sorted(new)
     assert all(torch.equal(s0[k], s1[k]) and s0[k].dtype == s1[k].dtype for k in s0)
     for k in ("encoder.word_proj_mu", "encoder.word_proj_dp"):
         assert s1[k].shape == (HIDDEN, DIM) and s1[k].dtype == torch.float32 and not s1[k].any()
