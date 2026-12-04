@@ -25,8 +25,11 @@ Shard = Annotated[str, Field(pattern=r"\.safetensors$", description="word-featur
 # torch.compile targets: the network forwards, as in the verified Lightning option (MAS stays eager).
 COMPILE_TARGETS = ("encoder", "decoder.estimator")
 # Arms that condition on speaker ids (n_spks > 1): R1-spk, ADR 0019 D2, research/collab/orch-a/10; h31_b1 = R1-spk +
-# word features (research/26 A7); round2_s2 = R1-spk + factorised stress ids (research/26 §3.1, H2.1's treatment).
-SPEAKER_ARMS = frozenset({"round1_spk", "h31_b1", "round2_s2"})
+# word features (research/26 A7); round2_s2 = R1-spk + factorised stress ids (research/26 §3.1, H2.1's treatment);
+# round2_s5 = R1-spk + stress ids into the duration predictor only (research/35 §2).
+SPEAKER_ARMS = frozenset({"round1_spk", "h31_b1", "round2_s2", "round2_s5"})
+# S5: the arms with model.dp_stress (and only they)
+DP_STRESS_ARMS = frozenset({"round2_s5"})
 # H3.1 layer specs, pre-registered (research/26 A7(b), research/32 §8): the last four layers of the frozen
 # Romanian BERT (the primary) or layers 5-8 (the selection candidate, validation only).
 LAYER_SPECS = ([9, 10, 11, 12], [5, 6, 7, 8])
@@ -208,6 +211,16 @@ class WordFeaturesModel(_Strict):
         return self
 
 
+class DPStressModel(_Strict):
+    """``model.dp_stress`` (S5, research/35 §2): ``nn.Embedding(n, dim)`` of the per-token stress ids (0 none,
+    1 primary, 2 secondary), concatenated to the duration predictor's detached input through ``dim`` zero-initialised
+    extra input channels of its first layer. The embedding is drawn from a seed derived from the run seed
+    (``matcha.adapter.dp_stress_seed``) without touching the global RNG."""
+
+    n: Literal[3]
+    dim: PosInt
+
+
 class ModelConfig(_Strict):
     """``matcha.models.matcha_tts.MatchaTTS`` arguments. No ``scheduler`` key: the engine path has none."""
 
@@ -228,15 +241,25 @@ class ModelConfig(_Strict):
     cfm: CFMConfig
     optimizer: OptimizerConfig
     word_features: WordFeaturesModel = WordFeaturesModel()
+    dp_stress: DPStressModel | None = Field(None, description="S5: stress ids into the duration predictor only")
 
     @model_serializer(mode="wrap")
     def _omit_dim_0_word_features(self, handler):
         """No ``word_features`` key at ``dim: 0``: the model is built without it (no parameters), and every other
-        arm's resolved config, run identity and export config stay what they were before H3.1."""
+        arm's resolved config, run identity and export config stay what they were before H3.1. Likewise no
+        ``dp_stress`` key while unset (S5)."""
         data = handler(self)
         if self.word_features.dim == 0:
             data.pop("word_features", None)
+        if self.dp_stress is None:
+            data.pop("dp_stress", None)
         return data
+
+    @property
+    def needs_stress_ids(self) -> bool:
+        """Whether the model takes per-token stress ids: S2 (``n_stress`` 4, into the phoneme embedding) or S5
+        (``dp_stress``, into the duration predictor only). Both take them from the A4′ sidecar."""
+        return self.n_stress == 4 or self.dp_stress is not None
 
 
 class MatchaRunConfig(_Strict):
@@ -274,13 +297,23 @@ class MatchaRunConfig(_Strict):
         if (m.n_spks > 1) != (self.arm in SPEAKER_ARMS):
             need = "> 1" if self.arm in SPEAKER_ARMS else "= 1"
             raise ValueError(f"arm {self.arm} needs n_spks {need}, got {m.n_spks}")
-        if (m.n_stress == 4) != (d.stress_mode == "factorised"):
-            raise ValueError(f"model.n_stress={m.n_stress} doesn't match data.stress_mode={d.stress_mode}")
+        if (m.dp_stress is not None) != (self.arm in DP_STRESS_ARMS):
+            need = "needs" if self.arm in DP_STRESS_ARMS else "takes no"
+            raise ValueError(f"arm {self.arm} {need} model.dp_stress (S5: stress ids into the duration predictor only)")
+        if m.dp_stress is not None and m.n_stress != 0:
+            raise ValueError("model.dp_stress (S5) gives the encoder no stress: model.n_stress must be 0")
+        if m.needs_stress_ids != (d.stress_mode == "factorised"):
+            raise ValueError(
+                f"model.n_stress={m.n_stress}, model.dp_stress={m.dp_stress} doesn't match data.stress_mode="
+                f"{d.stress_mode}: stress ids (factorised) exactly when the model takes them (n_stress 4 or dp_stress)"
+            )
         wf = m.word_features
         if (wf.dim > 0) != (d.word_features is not None):
             raise ValueError(
                 f"model.word_features.dim={wf.dim} needs data.word_features (the feature cache) exactly when dim > 0"
             )
+        if wf.dim > 0 and m.dp_stress is not None:
+            raise ValueError("model.word_features and model.dp_stress are separate arms (H3.1 B1, S5): not both")
         if wf.dim > 0:
             width = m.encoder.encoder_params.n_channels + (m.spk_emb_dim if m.n_spks > 1 else 0)
             if wf.hidden != width:
@@ -295,10 +328,11 @@ class MatchaRunConfig(_Strict):
         return self
 
     def _check_stress_labels(self) -> None:
-        """A4 and A15: factorised stress needs the A4′ labeller sidecar (or, in tests and gates only, the espeak_legacy
-        hatch); the other stress modes have no stress ids, so they refuse both."""
+        """A4 and A15: a model that takes stress ids (S2's embedding, S5's duration predictor:
+        ``model.needs_stress_ids``, which ``_consistent`` ties to stress_mode factorised) needs the A4′ labeller sidecar
+        (or, in tests and gates only, the espeak_legacy hatch); the other arms have no stress ids, so they refuse both."""
         d = self.data
-        if d.stress_mode != "factorised":
+        if not self.model.needs_stress_ids:
             if d.stress_labels is not None or d.stress_labels_source is not None:
                 raise ValueError(
                     f"stress_mode {d.stress_mode} has no stress ids: data.stress_labels and "

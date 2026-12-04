@@ -21,6 +21,11 @@
   ``MatchaBackend(allow_legacy_stress=True)``, for tests and gates only: no evaluation may score a model trained on
   espeak-ng's stress as an S2 model. Interface gap: ``ro_tts_infer``'s ``Export`` doesn't carry
   ``frontend.stress_labeller``, so ``load`` reads it from the export file itself (memory-mapped);
+- S5 stress (an export whose config sets ``model.dp_stress``, research/35 §2): the stress ids come from exactly the
+  S2 sources (the A4 labeller, the oracle on override targets, or the hatch's espeak-ng marks with
+  ``allow_legacy_stress``) and go to the duration predictor only: ``MatchaTTS`` routes them there and gives the
+  encoder none. An S5 item without one stress id per token is refused (ValueError), and the model itself refuses an
+  S5 forward without ids. Every other export's call is unchanged;
 - H2.1 oracle stress (``SynthItem.stress_override``): the phonemes go through
   ``ro_tts_frontend.oracle.stress_override_phonemes`` before ``encode``, which moves the target words' primary
   marks (``marks``: the ˈ tokens move; ``factorised``: the stress ids move) and refuses an item it can't place,
@@ -271,6 +276,11 @@ class MatchaBackend:
         tokens, stress = enc
         if not tokens:
             return SynthOutput(item.item_id, np.zeros((80, 0), np.float32), None, 0, failure="empty")
+        if self.cfg.model.dp_stress is not None and (stress is None or len(stress) != len(tokens)):
+            raise ValueError(
+                f"{item.item_id}: an S5 export (model.dp_stress) needs one stress id per token for its duration "
+                f"predictor; got {None if stress is None else len(stress)} for {len(tokens)} tokens"
+            )
         x = torch.tensor([tokens], dtype=torch.long, device=self.device)
         x_lengths = torch.tensor([len(tokens)], dtype=torch.long, device=self.device)
         s = torch.tensor([stress], dtype=torch.long, device=self.device)

@@ -16,6 +16,10 @@ adaptation appends one embedding row, the mean of the base's trained rows, for t
 (research/collab/orch-a/10, "Adaptation protocol"); the speaker map is in the adapter state of every
 checkpoint and in every export.
 
+S5 (``model.dp_stress``, research/35 §2): the model gets ``dp_stress = {n, dim, seed: dp_stress_seed(seed)}``; its
+stress embedding is drawn from that derived seed without touching the global RNG, so every other weight is
+R1-spk's. The data path, the export metadata and the adaptation checks are S2's (the A4 sidecar).
+
 Validation is losses only (no synthesis). The engine owns the rest of the M0-M1 contract (Part C of
 docs/collab/contract/M0-M1-engine-brief.md in the dissertation repo):
 
@@ -29,6 +33,7 @@ docs/collab/contract/M0-M1-engine-brief.md in the dissertation repo):
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 import hydra
@@ -42,6 +47,14 @@ from ro_tts_train import TrainAdapter
 from ro_tts_train.init_from import weights_of
 
 FRONTEND_NAME = "ro_tts_frontend"
+DP_STRESS_SEED_SALT = "ro-tts/s5/dp_stress"
+
+
+def dp_stress_seed(seed: int) -> int:
+    """S5: the seed of the duration-predictor stress embedding, derived from the run seed (the same rule in both
+    forks): the first 8 bytes of sha256("ro-tts/s5/dp_stress/<seed>"), big-endian, as a 63-bit integer."""
+    digest = hashlib.sha256(f"{DP_STRESS_SEED_SALT}/{seed}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") >> 1
 
 
 def check_base(cfg: MatchaRunConfig, state: dict) -> SpeakerMap | None:
@@ -95,6 +108,8 @@ class MatchaAdapter(TrainAdapter):
         model_cfg = self.cfg.model.model_dump(by_alias=True)
         if self.speakers is not None:  # one embedding row per id (17 when adapting: the mean row)
             model_cfg["n_spks"] = self.speakers.n_rows
+        if self.cfg.model.dp_stress is not None:  # S5: the embedding's seed, derived from the run seed
+            model_cfg["dp_stress"] = model_cfg["dp_stress"] | {"seed": dp_stress_seed(self.cfg.seed)}
         return hydra.utils.instantiate(model_cfg)
 
     def check_init(self, state: dict) -> None:

@@ -74,8 +74,25 @@ class ConvReluNorm(nn.Module):
         return x * x_mask
 
 
+def dp_stress_embedding(n, dim, seed):
+    """S5 (research/35 §2): ``nn.Embedding(n, dim)`` with ``nn.Embedding``'s own N(0, 1) init, drawn from a private
+    CPU generator seeded with ``seed``, inside ``torch.random.fork_rng``. No global RNG stream (CPU or CUDA) is
+    read or advanced, so every other module gets the same initial weights as without it."""
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    with torch.random.fork_rng(devices=[]):
+        weight = torch.randn(n, dim, generator=generator, device="cpu")
+        return torch.nn.Embedding(n, dim, _weight=weight)
+
+
 class DurationPredictor(nn.Module):
-    def __init__(self, in_channels, filter_channels, kernel_size, p_dropout):
+    def __init__(self, in_channels, filter_channels, kernel_size, p_dropout, extra_channels=0):
+        """``extra_channels`` (S5, research/35 §2): the first layer takes that many more input channels (the
+        stress embedding), concatenated after ``in_channels``. The layer is built exactly as without them (same
+        shape, same random draws); the weights of the extra channels are ``conv_1_extra``, (filter_channels,
+        extra_channels, kernel_size), zero and bias-free, created with ``torch.zeros`` (no random numbers). The
+        convolution is linear in its input channels, so ``conv_1(x) + conv1d(e, conv_1_extra)`` is the widened
+        layer applied to ``cat([x, e])``; with zero extra weights the second term is exactly 0 and the output is
+        bitwise the output without them. 0 (every other arm) creates nothing."""
         super().__init__()
         self.in_channels = in_channels
         self.filter_channels = filter_channels
@@ -87,9 +104,21 @@ class DurationPredictor(nn.Module):
         self.conv_2 = torch.nn.Conv1d(filter_channels, filter_channels, kernel_size, padding=kernel_size // 2)
         self.norm_2 = LayerNorm(filter_channels)
         self.proj = torch.nn.Conv1d(filter_channels, 1, 1)
+        self.extra_channels = extra_channels
+        if extra_channels > 0:
+            self.conv_1_extra = torch.nn.Parameter(torch.zeros(filter_channels, extra_channels, kernel_size))
 
-    def forward(self, x, x_mask):
+    def forward(self, x, x_mask, extra=None):
+        """x: (B, in_channels, T_text); x_mask: (B, 1, T_text); extra: (B, extra_channels, T_text), required exactly
+        when ``extra_channels > 0``. Returns logw (B, 1, T_text)."""
+        if (extra is None) != (self.extra_channels == 0):
+            raise ValueError(
+                f"this duration predictor takes {self.extra_channels} extra input channels; got "
+                f"{'none' if extra is None else tuple(extra.shape)}"
+            )
         x = self.conv_1(x * x_mask)
+        if extra is not None:
+            x = x + torch.nn.functional.conv1d(extra * x_mask, self.conv_1_extra, padding=self.conv_1.padding)
         x = torch.relu(x)
         x = self.norm_1(x)
         x = self.drop(x)
@@ -350,7 +379,13 @@ class TextEncoder(nn.Module):
         n_stress=0,
         word_dim=0,
         word_dropout=0.0,
+        dp_stress=None,
     ):
+        """``dp_stress`` (S5, research/35 §2): ``(n, dim, seed)`` or None. Per-token stress ids enter the duration
+        predictor only: ``nn.Embedding(n, dim)`` (``dp_stress_embedding``, seeded with ``seed``, no global RNG
+        draw), concatenated to the DP input after the ``torch.detach``, through ``dim`` zero-initialised extra
+        input channels of the DP's first layer. The encoder, ``proj_m`` and ``mu`` never see stress, and the
+        embedding is trained by the duration loss only. None (every other arm) creates nothing."""
         super().__init__()
         self.encoder_type = encoder_type
         self.n_vocab = n_vocab
@@ -397,7 +432,12 @@ class TextEncoder(nn.Module):
             duration_predictor_params.filter_channels_dp,
             duration_predictor_params.kernel_size,
             duration_predictor_params.p_dropout,
+            extra_channels=dp_stress[1] if dp_stress else 0,
         )
+        self.dp_stress_emb = None
+        if dp_stress is not None:
+            n, dim, seed = dp_stress
+            self.dp_stress_emb = dp_stress_embedding(n, dim, seed)
 
         # H3.1 B1 (research/32 §1.3 and §8, research/26 A7(a)): contextual word features c (word_dim per token)
         # enter through two bias-free projections, P_mu on the encoder output and P_d on the duration predictor's
@@ -428,7 +468,7 @@ class TextEncoder(nn.Module):
             c = torch.nn.functional.dropout(c, self.word_dropout, training=True)
         return c.transpose(1, 2)
 
-    def forward(self, x, x_lengths, spks=None, stress=None, word_feats=None, word_idx=None):
+    def forward(self, x, x_lengths, spks=None, stress=None, word_feats=None, word_idx=None, dp_stress=None):
         """Run forward pass to the transformer based encoder and duration predictor
 
         Args:
@@ -442,6 +482,9 @@ class TextEncoder(nn.Module):
                 shape: (batch_size, max_words + 1, word_dim), row 0 all zero
             word_idx (torch.Tensor, optional): each token's row of word_feats (0 = no word).
                 shape: (batch_size, max_text_length)
+            dp_stress (torch.Tensor, optional): S5 per-token stress ids for the duration predictor only, required
+                exactly when the encoder has ``dp_stress``; such an encoder refuses ``stress``.
+                shape: (batch_size, max_text_length)
 
         Returns:
             mu (torch.Tensor): average output of the encoder
@@ -453,6 +496,13 @@ class TextEncoder(nn.Module):
         """
         if self.word_dim == 0 and (word_feats is not None or word_idx is not None):
             raise ValueError("this encoder has no word features (word_dim=0); got word_feats/word_idx")
+        if self.dp_stress_emb is None:
+            if dp_stress is not None:
+                raise ValueError("this encoder has no duration-predictor stress (model.dp_stress null); got dp_stress")
+        elif dp_stress is None:
+            raise ValueError("S5 (model.dp_stress): the duration predictor needs per-token stress ids; got none")
+        elif stress is not None:
+            raise ValueError("S5 (model.dp_stress): stress ids go to the duration predictor only, not the encoder")
         x = self.emb(x)
         if self.stress_emb is not None and stress is not None:
             x = x + self.stress_emb(stress)
@@ -473,6 +523,9 @@ class TextEncoder(nn.Module):
         x_dp = torch.detach(x)
         if c is not None:
             x_dp = (x_dp + torch.matmul(self.word_proj_dp, c)) * x_mask  # sg(h') + P_d c: P_d gets dur_loss only
-        logw = self.proj_w(x_dp, x_mask)
+        if self.dp_stress_emb is None:
+            logw = self.proj_w(x_dp, x_mask)
+        else:  # S5: the stress embedding joins the detached DP input, so it gets the duration loss only
+            logw = self.proj_w(x_dp, x_mask, torch.transpose(self.dp_stress_emb(dp_stress), 1, -1))
 
         return mu, logw, x_mask

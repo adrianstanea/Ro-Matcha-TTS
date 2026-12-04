@@ -58,12 +58,15 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         use_precomputed_durations=False,
         n_stress=0,
         word_features=None,
+        dp_stress=None,
     ):
         super().__init__()
 
         self.save_hyperparameters(logger=False)
         # H3.1 B1: ``word_features`` is ``model.word_features`` (matcha.engine_config.WordFeaturesModel); None or
         # dim 0 (every other arm) adds nothing.
+        # S5: ``dp_stress`` is ``model.dp_stress`` plus the derived ``seed`` (matcha.adapter.dp_stress_seed), or None
+        # (every other arm): ``stress`` ids then go to the duration predictor only, and the encoder gets none.
         wf = dict(word_features or {})
         word_dim = int(wf.get("dim", 0))
         if word_dim > 0:
@@ -94,7 +97,9 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             n_stress,
             word_dim=word_dim,
             word_dropout=float(wf.get("dropout", 0.0)) if word_dim > 0 else 0.0,
+            dp_stress=None if dp_stress is None else (int(dp_stress["n"]), int(dp_stress["dim"]), int(dp_stress["seed"])),
         )
+        self.dp_stress = dp_stress is not None
 
         self.decoder = CFM(
             in_channels=2 * encoder.encoder_params.n_feats,
@@ -106,6 +111,13 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         )
 
         self.update_data_statistics(data_statistics)
+
+    def _encode(self, x, x_lengths, spks, stress, word_feats, word_idx):
+        """The text encoder, with ``stress`` routed: S5 gives the ids to the duration predictor only; every other arm
+        passes them to the encoder as before."""
+        if self.dp_stress:
+            return self.encoder(x, x_lengths, spks, None, word_feats, word_idx, dp_stress=stress)
+        return self.encoder(x, x_lengths, spks, stress, word_feats, word_idx)
 
     @torch.inference_mode()
     def synthesise(
@@ -167,7 +179,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             spks = self.spk_emb(spks.long())
 
         # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
-        mu_x, logw, x_mask = self.encoder(x, x_lengths, spks, stress, word_feats, word_idx)
+        mu_x, logw, x_mask = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
 
         w = torch.exp(logw) * x_mask
         w_ceil = torch.ceil(w) * length_scale
@@ -243,7 +255,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             spks = self.spk_emb(spks)
 
         # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
-        mu_x, logw, x_mask = self.encoder(x, x_lengths, spks, stress, word_feats, word_idx)
+        mu_x, logw, x_mask = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
         y_max_length = y.shape[-1]
 
         y_mask = sequence_mask(y_lengths, y_max_length).unsqueeze(1).to(x_mask)

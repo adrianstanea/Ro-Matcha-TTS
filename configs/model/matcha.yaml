@@ -15,6 +15,7 @@ out_size: null # Must be divisible by 4
 prior_loss: true
 use_precomputed_durations: ${data.load_durations}
 n_stress: 0 # Round 2 S2 sets 4 (unstressed/primary/secondary/unknown, research/26 A15 b); 0 adds no parameters
+dp_stress: null # S5 (experiment=round2_s5) sets {n: 4, dim: 64}; unset, the key is left out of the resolved config
 word_features: # H3.1 contextual word features (research/32 §8); dim 0 adds no parameters (experiment=h31_b1 sets 768)
   dim: 0
   hidden: 256 # encoder output width: n_channels (+ spk_emb_dim with speaker ids)
