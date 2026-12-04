@@ -20,6 +20,10 @@ CRITERIA (fixed before the backend was first run):
 - Refusals: dtype float16, an unknown solver / missing nfe / missing temperature / unsupported sampling
   fields, another frontend version, an unknown stress_mode, normalisation that disagrees with the model's
   buffers, a speaker on a single-speaker export, a speaker code that disagrees with speaker_id.
+- H2.1 oracle stress (``SynthItem.stress_override``, added after M4b): ``check_backend(..., check_stress=True)``
+  passes for every variant (a ``none`` export refuses any override; marks/factorised: moving the stress of
+  *joacă* changes the mel and a syllable mismatch is refused). An override that equals espeak-ng's own stress
+  gives the same mel bit for bit; a bad override refuses the whole request before any item is synthesised.
 """
 
 import json
@@ -40,7 +44,7 @@ from matcha.adapter import MatchaAdapter  # noqa: E402
 from matcha.backend import MatchaBackend  # noqa: E402
 from matcha.train_engine import load_config  # noqa: E402
 from ro_tts_infer.backend import item_seed  # noqa: E402
-from ro_tts_infer.contracts import SamplingSpec, SynthItem  # noqa: E402
+from ro_tts_infer.contracts import SamplingSpec, StressTarget, SynthItem  # noqa: E402
 from ro_tts_infer.testing import check_backend  # noqa: E402
 
 VAL = Path(os.environ.get("ROUND1_MANIFEST", "/store/manifests/swara1-round1-f30751f/val.jsonl"))
@@ -161,7 +165,7 @@ def exports(tmp_path_factory):
 @needs_manifest
 @pytest.mark.parametrize("variant", list(VARIANTS))
 def test_check_backend(exports, variant):
-    summary = check_backend(MatchaBackend, exports[variant])
+    summary = check_backend(MatchaBackend, exports[variant], check_stress=True)
     assert summary["items"] == 3 and all(n > 0 for n in summary["frames"].values())
     assert (summary["speaker"] is None) == (variant != "round1_spk")
 
@@ -254,3 +258,47 @@ def test_refusals(exports, tmp_path):
     (by_code,) = spk.synthesise([SynthItem("a", "Bună.", speaker=a)], SAMPLING)
     (by_row,) = spk.synthesise([SynthItem("a", "Bună.", speaker_id=spk.export.speaker_ids[a])], SAMPLING)
     assert np.array_equal(by_code.mel, by_row.mel)
+
+
+JOACA = "Copiii se joacă în parc."
+JOA_CA = ("joa", "că")
+
+
+@needs_manifest
+@pytest.mark.parametrize("variant", ["round1", "round1_spk"])
+def test_none_export_refuses_any_stress_override(exports, variant):
+    b = MatchaBackend()
+    b.load(exports[variant], device="cpu", dtype="float32")
+    code = sorted(b.export.speaker_ids)[0] if b.export.n_spks > 1 else None
+    row = b.export.speaker_row(code)
+    for override in ((StressTarget("joacă", JOA_CA, 1),), ()):
+        item = SynthItem("s", JOACA, speaker_id=row, speaker=code, stress_override=override)
+        with pytest.raises(ValueError, match="stress_mode='none'"):
+            list(b.synthesise([item], SAMPLING))
+
+
+@needs_manifest
+@pytest.mark.parametrize("variant", ["round1_marks", "factorised"])
+def test_stress_override_path(exports, variant):
+    b = MatchaBackend()
+    b.load(exports[variant], device="cpu", dtype="float32")
+    plain = SynthItem("s", JOACA)
+    same = SynthItem("s", JOACA, stress_override=(StressTarget("joacă", JOA_CA, 1),))  # espeak-ng's own stress
+    moved = SynthItem("s", JOACA, stress_override=(StressTarget("joacă", JOA_CA, 2),))
+    (a,), (b_same,), (c,) = (list(b.synthesise([it], SAMPLING)) for it in (plain, same, moved))
+    assert np.array_equal(a.mel, b_same.mel)
+    assert a.mel.shape != c.mel.shape or not np.array_equal(a.mel, c.mel)
+    tokens, stress = b.encode(JOACA)
+    moved_tokens, moved_stress = b.encode(JOACA, moved.stress_override)
+    if variant == "factorised":  # only the stress ids move
+        assert moved_tokens == tokens and moved_stress != stress
+    else:  # only the ˈ tokens move
+        assert moved_tokens != tokens and len(moved_tokens) == len(tokens) and moved_stress == stress
+    # a bad override anywhere refuses the request before any item is synthesised
+    bad = SynthItem("t", JOACA, stress_override=(StressTarget("joacă", ("jo", "a", "că"), 2),))
+    outputs = b.synthesise([plain, bad], SAMPLING)
+    with pytest.raises(ValueError, match="one nucleus"):
+        next(outputs)
+    missing = SynthItem("t", JOACA, stress_override=(StressTarget("joc", ("joc",), 1),))
+    with pytest.raises(ValueError, match="not in the text"):
+        list(b.synthesise([plain, missing], SAMPLING))
