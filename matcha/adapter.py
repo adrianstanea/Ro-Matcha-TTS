@@ -106,13 +106,6 @@ class MatchaAdapter(TrainAdapter):
         export). The labeller check needs the loaded sidecar, so it lives here, not in :func:`check_base` (which
         ``train_engine`` also runs before any data is read)."""
         base_map = check_base(self.cfg, state)
-        labels = self.cfg.data.stress_labels
-        check_base_labeller(
-            state,
-            self.stress_labels,
-            sidecar_sha256=None if labels is None else labels.sha256,
-            where=f"init_from {self.cfg.engine.init_from}",
-        )
         if self._adapting() and base_map.speakers != self.speakers.speakers:
             raise ValueError(f"init_from {self.cfg.engine.init_from} has another speaker map than this run uses")
         with torch.device("meta"):
@@ -121,6 +114,14 @@ class MatchaAdapter(TrainAdapter):
         arm = (state.get("config") or {}).get("arm")
         if arm is not None and arm != self.cfg.arm:
             raise ValueError(f"init_from {self.cfg.engine.init_from} was trained for arm {arm}, not {self.cfg.arm}")
+        # last: a base of another arm or weight shape is refused for that first (e.g. n_stress: stress_emb)
+        labels = self.cfg.data.stress_labels
+        check_base_labeller(
+            state,
+            self.stress_labels,
+            sidecar_sha256=None if labels is None else labels.sha256,
+            where=f"init_from {self.cfg.engine.init_from}",
+        )
 
     def init_weights(self, model: torch.nn.Module, state: dict) -> None:
         """Weights only, from an export or engine checkpoint (``model``), a Lightning checkpoint (``state_dict``)
