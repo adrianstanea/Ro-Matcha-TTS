@@ -57,10 +57,21 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         prior_loss=True,
         use_precomputed_durations=False,
         n_stress=0,
+        word_features=None,
     ):
         super().__init__()
 
         self.save_hyperparameters(logger=False)
+        # H3.1 B1: ``word_features`` is ``model.word_features`` (matcha.engine_config.WordFeaturesModel); None or
+        # dim 0 (every other arm) adds nothing.
+        wf = dict(word_features or {})
+        word_dim = int(wf.get("dim", 0))
+        if word_dim > 0:
+            width = encoder.encoder_params.n_channels + (spk_emb_dim if n_spks > 1 else 0)
+            spec = (wf.get("fuse"), wf.get("init"), wf.get("bias"), wf.get("hidden"))
+            if spec != ("output_add_dp", "zeros_no_rng", False, width):
+                need = f"fuse output_add_dp, init zeros_no_rng, no bias, hidden {width}"
+                raise ValueError(f"word_features {wf}: needs {need}")
 
         self.n_vocab = n_vocab
         self.n_spks = n_spks
@@ -81,6 +92,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             n_spks,
             spk_emb_dim,
             n_stress,
+            word_dim=word_dim,
+            word_dropout=float(wf.get("dropout", 0.0)) if word_dim > 0 else 0.0,
         )
 
         self.decoder = CFM(
@@ -96,7 +109,17 @@ class MatchaTTS(BaseLightningClass):  # 🍵
 
     @torch.inference_mode()
     def synthesise(
-        self, x, x_lengths, n_timesteps, temperature=1.0, spks=None, length_scale=1.0, stress=None, generator=None
+        self,
+        x,
+        x_lengths,
+        n_timesteps,
+        temperature=1.0,
+        spks=None,
+        length_scale=1.0,
+        stress=None,
+        generator=None,
+        word_feats=None,
+        word_idx=None,
     ):
         """
         Generates mel-spectrogram from text. Returns:
@@ -117,6 +140,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
                 Increase value to slow down generated speech and vice versa.
             generator (torch.Generator, optional): inference only; the decoder's noise comes from it (drawn on
                 the CPU in float32) instead of the global RNG. None (the default) is unchanged.
+            word_feats, word_idx (torch.Tensor, optional): H3.1 word features (B, max_words + 1, dim) with the zero
+                row 0, and each token's row (B, max_text_length); required exactly when the model has them.
 
         Returns:
             dict: {
@@ -142,7 +167,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             spks = self.spk_emb(spks.long())
 
         # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
-        mu_x, logw, x_mask = self.encoder(x, x_lengths, spks, stress)
+        mu_x, logw, x_mask = self.encoder(x, x_lengths, spks, stress, word_feats, word_idx)
 
         w = torch.exp(logw) * x_mask
         w_ceil = torch.ceil(w) * length_scale
@@ -176,7 +201,20 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             "rtf": rtf,
         }
 
-    def forward(self, x, x_lengths, y, y_lengths, spks=None, out_size=None, cond=None, durations=None, stress=None):
+    def forward(
+        self,
+        x,
+        x_lengths,
+        y,
+        y_lengths,
+        spks=None,
+        out_size=None,
+        cond=None,
+        durations=None,
+        stress=None,
+        word_feats=None,
+        word_idx=None,
+    ):
         """
         Computes 3 losses:
             1. duration loss: loss between predicted token durations and those extracted by Monotonic Alignment
@@ -198,13 +236,14 @@ class MatchaTTS(BaseLightningClass):  # 🍵
                 Should be divisible by 2^{num of UNet downsamplings}. Needed to increase batch size.
             spks (torch.Tensor, optional): speaker ids.
                 shape: (batch_size,)
+            word_feats, word_idx (torch.Tensor, optional): H3.1 word features, as in ``synthesise``.
         """
         if self.n_spks > 1:
             # Get speaker embedding
             spks = self.spk_emb(spks)
 
         # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
-        mu_x, logw, x_mask = self.encoder(x, x_lengths, spks, stress)
+        mu_x, logw, x_mask = self.encoder(x, x_lengths, spks, stress, word_feats, word_idx)
         y_max_length = y.shape[-1]
 
         y_mask = sequence_mask(y_lengths, y_max_length).unsqueeze(1).to(x_mask)

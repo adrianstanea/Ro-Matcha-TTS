@@ -9,6 +9,7 @@ import torch
 from lightning import LightningDataModule
 from torch.utils.data.dataloader import DataLoader
 
+from matcha.data.word_features import SafetensorsWordFeatureStore, check_item, stack_word_features
 from matcha.text import text_to_sequence
 from matcha.utils.audio import mel_spectrogram
 from matcha.utils.model import fix_len_compatibility, normalize
@@ -45,9 +46,14 @@ class TextMelDataModule(LightningDataModule):
         load_durations,
         stress_mode=None,
         speaker_map=None,
+        word_features=None,
     ):
         """``speaker_map`` (R1-spk, manifests only): speaker -> id (``ro_tts_data.speakers.SpeakerMap.index``),
-        passed by the engine path at instantiation, not set in the Hydra data config."""
+        passed by the engine path at instantiation, not set in the Hydra data config.
+
+        ``word_features`` (H3.1 B1, manifests only): the validated ``data.word_features`` block
+        (``matcha.engine_config.WordFeaturesData``); its ``train_shard``/``valid_shard`` are read by utterance id
+        and must carry its ``cache_key``. None (every other arm) changes nothing."""
         super().__init__()
 
         # this line allows to access init params with 'self.hparams' attribute
@@ -61,6 +67,12 @@ class TextMelDataModule(LightningDataModule):
         careful not to execute things like random split twice!
         """
         # load and split datasets only if not loaded already
+        wf = self.hparams.word_features
+        stores = (None, None)
+        if wf is not None:
+            stores = tuple(
+                SafetensorsWordFeatureStore(wf[k], cache_key=wf["cache_key"]) for k in ("train_shard", "valid_shard")
+            )
 
         self.trainset = TextMelDataset(  # pylint: disable=attribute-defined-outside-init
             self.hparams.train_filelist_path,
@@ -79,6 +91,7 @@ class TextMelDataModule(LightningDataModule):
             self.hparams.load_durations,
             stress_mode=self.hparams.stress_mode,
             speaker_ids=self.hparams.speaker_map,
+            word_store=stores[0],
         )
         self.validset = TextMelDataset(  # pylint: disable=attribute-defined-outside-init
             self.hparams.valid_filelist_path,
@@ -97,6 +110,7 @@ class TextMelDataModule(LightningDataModule):
             self.hparams.load_durations,
             stress_mode=self.hparams.stress_mode,
             speaker_ids=self.hparams.speaker_map,
+            word_store=stores[1],
         )
 
     def train_dataloader(self):
@@ -172,7 +186,13 @@ class TextMelDataset(torch.utils.data.Dataset):
         load_durations=False,
         stress_mode=None,
         speaker_ids=None,
+        word_store=None,
     ):
+        # H3.1 B1: `word_store` (matcha.data.word_features.WordFeatureStore) gives each manifest row's contextual
+        # word features and per-token word index by the row's `id`; None (every other arm) changes nothing.
+        if word_store is not None and not str(filelist_path).endswith(".jsonl"):
+            raise ValueError("word features are keyed by utterance id: they need a .jsonl manifest")
+        self.word_store = word_store
         # Round 1-3: a `.jsonl` manifest (packages/ro_tts_data) carries frozen phonemes from the shared
         # frontend (packages/ro_tts_frontend); `stress_mode` is none | factorised | marks. Legacy
         # `path|text` filelists keep the original cleaner path.
@@ -221,7 +241,7 @@ class TextMelDataset(torch.utils.data.Dataset):
                 row["phonemes"], row["text"], stress_mode=self.stress_mode, add_blank=self.add_blank, blank_id=0
             )
             text = torch.IntTensor(enc.tokens)
-            return {
+            point = {
                 "x": text,
                 "y": self.get_mel(row["audio"]),
                 "spk": self.speaker_ids[row["speaker"]] if self.speaker_ids is not None else None,
@@ -230,6 +250,11 @@ class TextMelDataset(torch.utils.data.Dataset):
                 "durations": self.get_durations(row["audio"], text) if self.load_durations else None,
                 "stress": torch.LongTensor(enc.stress),
             }
+            if self.word_store is not None:
+                feats, idx = self.word_store.get(row["id"])
+                check_item(row["id"], feats, idx, self.word_store.dim, n_tokens=len(enc.tokens))
+                point["word_feats"], point["word_idx"] = feats, idx
+            return point
         if self.n_spks > 1:
             filepath, spk, text = (
                 filepath_and_text[0],
@@ -348,4 +373,13 @@ class TextMelBatchCollate:
             "x_texts": x_texts,
             "durations": durations if not torch.eq(durations, 0).all() else None,
             "stress": stress,
-        }
+        } | self._word_features(batch, x_max_length)
+
+    @staticmethod
+    def _word_features(batch, x_max_length) -> dict:
+        """H3.1 B1: ``word_feats`` (B, W_max + 1, dim) with the zero "no word" row 0 and ``word_idx`` (B, T_max)
+        padded with 0 (``stack_word_features``); no keys for items without features (every other arm)."""
+        if batch[0].get("word_feats") is None:
+            return {}
+        word_feats, word_idx = stack_word_features([(it["word_feats"], it["word_idx"]) for it in batch], x_max_length)
+        return {"word_feats": word_feats, "word_idx": word_idx}

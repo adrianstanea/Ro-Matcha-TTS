@@ -1,0 +1,39 @@
+# @package _global_
+# H3.1 arm B1 (research/26 §4 and A7, research/32 §1 and §8): R1-spk (experiment=round1_spk, the B0 control,
+# unchanged at word_features.dim 0) plus frozen contextual word features from Romanian BERT, precomputed offline.
+# The encoder output gets h' = h + P_mu c and the duration predictor x_dp = sg(h') + P_d c, where c gathers each
+# token's word vector (ro_tts_frontend.word_index; blanks and punctuation attach to the word on their left).
+# P_mu and P_d are 256 x 768, bias-free and zero at init without drawing random numbers, so step 0 equals B0.
+# The feature cache (zscore_stats, cache_key, shards) comes from the extractor; until it exists this arm can't run:
+#   python -m matcha.train_engine experiment=h31_b1 seed=<s> data.word_features.zscore_stats=<sha256> \
+#       data.word_features.cache_key=<sha256> data.word_features.train_shard=<train.safetensors> \
+#       data.word_features.valid_shard=<val.safetensors>
+defaults:
+  - round1_spk
+  - _self_
+
+arm: h31_b1
+round: round3
+tags: ["swara1", "round3", "h31", "b1", "spk"]
+run_name: h31-b1
+model:
+  word_features:
+    dim: 768
+    hidden: 256 # n_channels 192 + spk_emb_dim 64
+    fuse: output_add_dp
+    init: zeros_no_rng
+    bias: false
+    dropout: 0.1
+data:
+  word_features:
+    source: ro_bert_cased
+    revision: 37fb0ffb4bc4f7c4cde429626775685fb18f234f
+    do_lower_case: false
+    strip_accents: false
+    layers: [9, 10, 11, 12] # mean of hidden_states[9:13]; the selection candidate is [5, 6, 7, 8]
+    pool: mean_nonpunct
+    context: sentence
+    zscore_stats: ??? # sha256 of the train-split per-dimension mean/sd
+    cache_key: ??? # research/32 §1.4 step 5; the shards' metadata must carry the same value
+    train_shard: ??? # safetensors, keyed by the train manifest's utterance ids
+    valid_shard: ??? # safetensors, keyed by the val manifest's utterance ids

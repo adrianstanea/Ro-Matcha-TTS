@@ -9,7 +9,7 @@ annotations at class creation.
 
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from ro_tts_data.mel_contract import CONTRACT_V1
 from ro_tts_train import EngineConfig
@@ -18,11 +18,16 @@ PosInt = Annotated[int, Field(ge=1)]
 NonNegInt = Annotated[int, Field(ge=0)]
 Name = Annotated[str, Field(min_length=1)]
 Manifest = Annotated[str, Field(pattern=r"\.jsonl$", description="frozen JSONL manifest (packages/ro_tts_data)")]
+Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+Shard = Annotated[str, Field(pattern=r"\.safetensors$", description="word-feature shard (matcha.data.word_features)")]
 
 # torch.compile targets: the network forwards, as in the verified Lightning option (MAS stays eager).
 COMPILE_TARGETS = ("encoder", "decoder.estimator")
 # Arms that condition on speaker ids (n_spks > 1): R1-spk, ADR 0019 D2, research/collab/orch-a/10.
-SPEAKER_ARMS = frozenset({"round1_spk"})
+SPEAKER_ARMS = frozenset({"round1_spk", "h31_b1"})  # h31_b1 = R1-spk + word features (research/26 A7)
+# H3.1 layer specs, pre-registered (research/26 A7(b), research/32 §8): the last four layers of the frozen
+# Romanian BERT (the primary) or layers 5-8 (the selection candidate, validation only).
+LAYER_SPECS = ([9, 10, 11, 12], [5, 6, 7, 8])
 
 
 def _contract(field: str):
@@ -45,6 +50,29 @@ class _Strict(BaseModel):
 class MelStats(_Strict):
     mel_mean: float
     mel_std: Annotated[float, Field(gt=0)]
+
+
+def _layer_spec(value: list[int]) -> list[int]:
+    if value not in LAYER_SPECS:
+        raise ValueError(f"layers must be one of the pre-registered specs {LAYER_SPECS}, got {value}")
+    return value
+
+
+class WordFeaturesData(_Strict):
+    """``data.word_features`` (H3.1 B1, research/32 §8): what the offline extractor computed and where it wrote
+    it. Every field but the hashes and shard paths is pinned to the pre-registered value (research/26 A7(b))."""
+
+    source: Literal["ro_bert_cased"]
+    revision: Literal["37fb0ffb4bc4f7c4cde429626775685fb18f234f"]
+    do_lower_case: Literal[False]
+    strip_accents: Literal[False]
+    layers: Annotated[list[int], AfterValidator(_layer_spec)]
+    pool: Literal["mean_nonpunct"]
+    context: Literal["sentence"]
+    zscore_stats: Sha256 = Field(description="sha256 of the train-split z-score statistics")
+    cache_key: Sha256 = Field(description="research/32 §1.4 step 5; every shard must carry it")
+    train_shard: Shard
+    valid_shard: Shard
 
 
 class DataConfig(_Strict):
@@ -71,6 +99,16 @@ class DataConfig(_Strict):
     seed: NonNegInt
     load_durations: bool
     stress_mode: Literal["none", "factorised", "marks"]
+    word_features: WordFeaturesData | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_word_features(self, handler):
+        """No ``word_features`` key when there are none, so every other arm's resolved config, run identity and
+        export config stay what they were before H3.1."""
+        data = handler(self)
+        if self.word_features is None:
+            data.pop("word_features", None)
+        return data
 
 
 class EncoderParams(_Strict):
@@ -124,6 +162,29 @@ class OptimizerConfig(_Strict):
     weight_decay: Annotated[float, Field(ge=0)]
 
 
+class WordFeaturesModel(_Strict):
+    """``model.word_features`` (H3.1, research/32 §8, research/26 A7(a)). ``dim: 0`` (the default) adds nothing.
+    ``dim: 768``: ``h' = h + P_mu c`` on the encoder output and ``x_dp = sg(h') + P_d c`` into the duration
+    predictor; ``P_mu``, ``P_d`` are (hidden, dim), bias-free, zero-initialised without drawing random numbers;
+    ``dropout`` is element-wise on the gathered features ``c`` (training only)."""
+
+    dim: Literal[0, 768] = 0
+    hidden: PosInt = Field(256, description="the encoder output width: n_channels (+ spk_emb_dim with speaker ids)")
+    fuse: Literal["output_add_dp", "output_add", "input_add", "dp_only"] = "output_add_dp"
+    init: Literal["zeros_no_rng"] = "zeros_no_rng"
+    bias: Literal[False] = False
+    dropout: Annotated[float, Field(ge=0, lt=1)] = 0.1
+
+    @model_validator(mode="after")
+    def _primary_only(self) -> Self:
+        if self.fuse != "output_add_dp":
+            raise ValueError(
+                f"fuse={self.fuse}: only the pre-registered primary output_add_dp is implemented (research/32 §8 "
+                "lists the others as descriptive variants)"
+            )
+        return self
+
+
 class ModelConfig(_Strict):
     """``matcha.models.matcha_tts.MatchaTTS`` arguments. No ``scheduler`` key: the engine path has none."""
 
@@ -141,6 +202,16 @@ class ModelConfig(_Strict):
     decoder: DecoderConfig
     cfm: CFMConfig
     optimizer: OptimizerConfig
+    word_features: WordFeaturesModel = WordFeaturesModel()
+
+    @model_serializer(mode="wrap")
+    def _omit_dim_0_word_features(self, handler):
+        """No ``word_features`` key at ``dim: 0``: the model is built without it (no parameters), and every other
+        arm's resolved config, run identity and export config stay what they were before H3.1."""
+        data = handler(self)
+        if self.word_features.dim == 0:
+            data.pop("word_features", None)
+        return data
 
 
 class MatchaRunConfig(_Strict):
@@ -180,6 +251,17 @@ class MatchaRunConfig(_Strict):
             raise ValueError(f"arm {self.arm} needs n_spks {need}, got {m.n_spks}")
         if (m.n_stress == 3) != (d.stress_mode == "factorised"):
             raise ValueError(f"model.n_stress={m.n_stress} doesn't match data.stress_mode={d.stress_mode}")
+        wf = m.word_features
+        if (wf.dim > 0) != (d.word_features is not None):
+            raise ValueError(
+                f"model.word_features.dim={wf.dim} needs data.word_features (the feature cache) exactly when dim > 0"
+            )
+        if wf.dim > 0:
+            width = m.encoder.encoder_params.n_channels + (m.spk_emb_dim if m.n_spks > 1 else 0)
+            if wf.hidden != width:
+                raise ValueError(f"model.word_features.hidden={wf.hidden} must be the encoder output width {width}")
+            if d.stress_mode == "marks":
+                raise ValueError("word features index the mark-free B0 stream; stress_mode=marks is not supported")
         if e.compile_targets:
             raise ValueError("set compile=true instead of engine.compile_targets")
         if (self.adaptation is None) != (e.init_from is None):

@@ -13,6 +13,11 @@
   built under ``torch.random.fork_rng`` so ``load`` leaves it untouched too;
 - sampler: the fixed-step Euler ODE solver (``cfm.solver: euler``), ``nfe`` = ``n_timesteps``; ``temperature``
   scales the initial noise, ``z = eps * temperature`` (upstream Matcha); ``length_scale`` is 1;
+- H3.1 word features (an export with ``model.word_features.dim > 0``): ``SynthItem`` has no feature field, so the
+  backend takes a feature source at construction, ``MatchaBackend(word_features=<WordFeatureStore keyed by
+  item_id>)`` (``matcha.data.word_features``; e.g. the precomputed RoTTS-Eval shard), and ``load`` refuses such an
+  export without one. Each item's ``word_idx`` must match its tokens; the features are batched as in training
+  (``stack_word_features``). Exports without word features refuse a source;
 - output: Matcha trains on ``(mel - mean) / std`` (``mel_normalisation`` kind ``mean_std``), so the decoder
   output is mapped back with ``mel * std + mean`` (Matcha's ``denormalize``) using the export's values, which
   must equal the model's ``mel_mean``/``mel_std`` buffers: a contract log-mel, float32 ``(80, T)``.
@@ -27,6 +32,7 @@ import numpy as np
 import torch
 
 from matcha.adapter import FRONTEND_NAME, MatchaAdapter
+from matcha.data.word_features import WordFeatureStore, check_item, stack_word_features
 from matcha.engine_config import MatchaRunConfig
 from ro_tts_frontend import FRONTEND_VERSION, RomanianPhonemizer, encode, normalize
 from ro_tts_infer.backend import item_seed
@@ -77,7 +83,9 @@ class MatchaBackend:
     output = "mel"
     native_sr = 22050
 
-    def __init__(self) -> None:
+    def __init__(self, word_features: WordFeatureStore | None = None) -> None:
+        """``word_features``: the per-item feature source an H3.1 export needs (see the module docstring)."""
+        self.word_features = word_features
         self.export: Export | None = None
         self.cfg: MatchaRunConfig | None = None
         self.model = None
@@ -104,6 +112,17 @@ class MatchaBackend:
         cfg = MatchaRunConfig.model_validate(exp.config)  # extra="forbid": a config this fork doesn't know is refused
         if cfg.data.stress_mode != exp.stress_mode:
             raise ValueError(f"config stress_mode {cfg.data.stress_mode!r} != export {exp.stress_mode!r}")
+        dim = cfg.model.word_features.dim
+        if dim > 0 and self.word_features is None:
+            raise ValueError(
+                f"this export uses contextual word features (model.word_features.dim={dim}, H3.1 B1), and "
+                "ro_tts_infer's SynthItem carries none: construct MatchaBackend(word_features=<store keyed by "
+                "item_id>) with the item set's precomputed features (interface gap: no feature source in ro_tts_infer)"
+            )
+        if dim == 0 and self.word_features is not None:
+            raise ValueError("this export has no word features; don't pass a word_features source")
+        if dim > 0 and self.word_features.dim != dim:
+            raise ValueError(f"word_features source has dim {self.word_features.dim}, the export {dim}")
         with torch.random.fork_rng(devices=[]):  # module init draws from the global RNG; restore it after
             model = MatchaAdapter(cfg, speakers=exp.speaker_map).build_model()
         model.load_state_dict(exp.state_dict, strict=True)
@@ -141,10 +160,16 @@ class MatchaBackend:
         x_lengths = torch.tensor([len(tokens)], dtype=torch.long, device=self.device)
         s = torch.tensor([stress], dtype=torch.long, device=self.device)
         spks = None if row is None else torch.tensor([row], dtype=torch.long, device=self.device)
+        words = {}
+        if self.word_features is not None:
+            feats, idx = self.word_features.get(item.item_id)
+            check_item(item.item_id, feats, idx, self.word_features.dim, n_tokens=len(tokens))
+            wf, wi = stack_word_features([(feats, idx)], len(tokens))
+            words = {"word_feats": wf.to(self.device), "word_idx": wi.to(self.device)}
         generator = torch.Generator().manual_seed(item_seed(sampling.seed, item.item_id))
         out = self.model.synthesise(
             x, x_lengths, n_timesteps=sampling.nfe, temperature=sampling.temperature, spks=spks, length_scale=1.0,
-            stress=s, generator=generator,
+            stress=s, generator=generator, **words,
         )  # fmt: skip
         mel = out["decoder_outputs"][0] * self._std + self._mean  # undo mean_std: a contract log-mel
         mel = np.ascontiguousarray(mel.to("cpu", torch.float32).numpy())

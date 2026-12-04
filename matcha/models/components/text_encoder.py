@@ -348,6 +348,8 @@ class TextEncoder(nn.Module):
         n_spks=1,
         spk_emb_dim=128,
         n_stress=0,
+        word_dim=0,
+        word_dropout=0.0,
     ):
         super().__init__()
         self.encoder_type = encoder_type
@@ -397,7 +399,36 @@ class TextEncoder(nn.Module):
             duration_predictor_params.p_dropout,
         )
 
-    def forward(self, x, x_lengths, spks=None, stress=None):
+        # H3.1 B1 (research/32 §1.3 and §8, research/26 A7(a)): contextual word features c (word_dim per token)
+        # enter through two bias-free projections, P_mu on the encoder output and P_d on the duration predictor's
+        # detached input. Both start at zero, created with torch.zeros so no random numbers are drawn and every
+        # other module gets the same initial weights as the arm without features. word_dim = 0 creates nothing.
+        self.word_dim, self.word_dropout = word_dim, word_dropout
+        if word_dim > 0:
+            hidden = self.n_channels + (spk_emb_dim if n_spks > 1 else 0)
+            self.word_proj_mu = torch.nn.Parameter(torch.zeros(hidden, word_dim))
+            self.word_proj_dp = torch.nn.Parameter(torch.zeros(hidden, word_dim))
+
+    def _word_context(self, word_feats, word_idx, x):
+        """c = dropout(gather(word_feats, word_idx)), (B, word_dim, T_text), in the projections' dtype.
+
+        word_feats: (B, W_max + 1, word_dim), row 0 all zero ("no word" and padding); word_idx: (B, T_text) ints.
+        Dropout is element-wise, training only; it draws from the global RNG, after the encoder stack.
+        """
+        if word_feats is None or word_idx is None:
+            raise ValueError(f"this encoder takes word features (word_dim={self.word_dim}): give word_feats, word_idx")
+        if word_feats.dim() != 3 or word_feats.shape[-1] != self.word_dim:
+            raise ValueError(f"word_feats must be (B, W, {self.word_dim}), got {tuple(word_feats.shape)}")
+        if tuple(word_idx.shape) != (x.shape[0], x.shape[-1]):
+            raise ValueError(f"word_idx must be (B, T_text) = {(x.shape[0], x.shape[-1])}, got {tuple(word_idx.shape)}")
+        feats = word_feats.to(self.word_proj_mu.dtype)
+        index = word_idx.long().unsqueeze(-1).expand(-1, -1, self.word_dim)
+        c = torch.gather(feats, 1, index)  # (B, T_text, word_dim)
+        if self.training and self.word_dropout > 0:
+            c = torch.nn.functional.dropout(c, self.word_dropout, training=True)
+        return c.transpose(1, 2)
+
+    def forward(self, x, x_lengths, spks=None, stress=None, word_feats=None, word_idx=None):
         """Run forward pass to the transformer based encoder and duration predictor
 
         Args:
@@ -407,6 +438,10 @@ class TextEncoder(nn.Module):
                 shape: (batch_size,)
             spks (torch.Tensor, optional): speaker ids. Defaults to None.
                 shape: (batch_size,)
+            word_feats (torch.Tensor, optional): H3.1 word features, required exactly when word_dim > 0.
+                shape: (batch_size, max_words + 1, word_dim), row 0 all zero
+            word_idx (torch.Tensor, optional): each token's row of word_feats (0 = no word).
+                shape: (batch_size, max_text_length)
 
         Returns:
             mu (torch.Tensor): average output of the encoder
@@ -416,6 +451,8 @@ class TextEncoder(nn.Module):
             x_mask (torch.Tensor): mask for the text input
                 shape: (batch_size, 1, max_text_length)
         """
+        if self.word_dim == 0 and (word_feats is not None or word_idx is not None):
+            raise ValueError("this encoder has no word features (word_dim=0); got word_feats/word_idx")
         x = self.emb(x)
         if self.stress_emb is not None and stress is not None:
             x = x + self.stress_emb(stress)
@@ -427,9 +464,15 @@ class TextEncoder(nn.Module):
         if self.n_spks > 1:
             x = torch.cat([x, spks.unsqueeze(-1).repeat(1, 1, x.shape[-1])], dim=1)
         x = self.encoder(x, x_mask)
+        c = None
+        if self.word_dim > 0:
+            c = self._word_context(word_feats, word_idx, x)
+            x = (x + torch.matmul(self.word_proj_mu, c)) * x_mask  # h' = h + P_mu c
         mu = self.proj_m(x) * x_mask
 
         x_dp = torch.detach(x)
+        if c is not None:
+            x_dp = (x_dp + torch.matmul(self.word_proj_dp, c)) * x_mask  # sg(h') + P_d c: P_d gets dur_loss only
         logw = self.proj_w(x_dp, x_mask)
 
         return mu, logw, x_mask

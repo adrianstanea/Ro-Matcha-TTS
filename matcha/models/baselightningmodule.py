@@ -67,6 +67,8 @@ class BaseLightningClass(LightningModule, ABC):
             out_size=self.out_size,
             durations=batch["durations"],
             stress=batch.get("stress"),
+            word_feats=batch.get("word_feats"),
+            word_idx=batch.get("word_idx"),
         )
         return {
             "dur_loss": dur_loss,
