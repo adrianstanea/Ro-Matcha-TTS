@@ -23,7 +23,16 @@ CRITERIA (fixed before the backend was first run):
 - H2.1 oracle stress (``SynthItem.stress_override``, added after M4b): ``check_backend(..., check_stress=True)``
   passes for every variant (a ``none`` export refuses any override; marks/factorised: moving the stress of
   *joacă* changes the mel and a syllable mismatch is refused). An override that equals espeak-ng's own stress
-  gives the same mel bit for bit; a bad override refuses the whole request before any item is synthesised.
+  gives the same mel bit for bit.
+- Per-item refusals (``ro_tts_infer.backend.ItemRefused``, a ValueError; agreed with the evaluation lane
+  2026-12-04, replacing "a bad override refuses the whole request"): an oracle refusal
+  (``ro_tts_frontend.oracle.StressOverrideRefused``, kept as ``__cause__``) and every speaker refusal (any
+  speaker on a single-speaker export, a foreign or out-of-range ``speaker_id``, an unknown code, a code/id
+  mismatch) raise ``ItemRefused``; other errors (a missing speaker on a speaker-id export, a plain ValueError or
+  RuntimeError from encoding) are not converted. Items are validated one at a time: for a list, the items
+  before a refused one are yielded and the ones after it are never encoded. Through ``ro_tts_infer.run.
+  run_request``, a request with one good and one refused item writes one output and records one refusal in
+  synth.json, without aborting; the good item's mel equals that of a request with it alone.
 """
 
 import json
@@ -41,10 +50,20 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from matcha.adapter import MatchaAdapter  # noqa: E402
-from matcha.backend import MatchaBackend  # noqa: E402
+from matcha.backend import MatchaBackend, speaker_row  # noqa: E402
 from matcha.train_engine import load_config  # noqa: E402
-from ro_tts_infer.backend import item_seed  # noqa: E402
-from ro_tts_infer.contracts import SamplingSpec, StressTarget, SynthItem  # noqa: E402
+from ro_tts_frontend.oracle import StressOverrideRefused  # noqa: E402
+from ro_tts_infer.backend import ItemRefused, item_seed  # noqa: E402
+from ro_tts_infer.contracts import (  # noqa: E402
+    SamplingSpec,
+    StressTarget,
+    SynthItem,
+    SynthOutput,
+    SynthRecord,
+    SynthRequest,
+)
+from ro_tts_infer.export import Export  # noqa: E402
+from ro_tts_infer.run import run_request  # noqa: E402
 from ro_tts_infer.testing import check_backend  # noqa: E402
 
 VAL = Path(os.environ.get("ROUND1_MANIFEST", "/store/manifests/swara1-round1-f30751f/val.jsonl"))
@@ -232,7 +251,7 @@ def test_refusals(exports, tmp_path):
         with pytest.raises(ValueError):
             list(b.synthesise([item], SAMPLING.model_copy(update=bad)))
     assert len(list(b.synthesise([item], SAMPLING.model_copy(update={"solver": "euler"})))) == 1
-    with pytest.raises(ValueError, match="no speaker ids"):
+    with pytest.raises(ItemRefused, match="no speaker ids"):
         list(b.synthesise([SynthItem("a", "Bună ziua.", speaker="bas")], SAMPLING))
 
     src = exports["round1"]
@@ -251,10 +270,15 @@ def test_refusals(exports, tmp_path):
     spk = MatchaBackend()
     spk.load(exports["round1_spk"], device="cpu", dtype="float32")
     a, c = sorted(spk.export.speaker_ids)[:2]
-    with pytest.raises(ValueError, match="is row"):
+    with pytest.raises(ItemRefused, match="is row"):
         list(spk.synthesise([SynthItem("a", "Bună.", speaker_id=spk.export.speaker_ids[a], speaker=c)], SAMPLING))
-    with pytest.raises(ValueError, match="needs speaker_id"):
+    with pytest.raises(ItemRefused, match="not in this export"):
+        list(spk.synthesise([SynthItem("a", "Bună.", speaker="ZZZ")], SAMPLING))
+    with pytest.raises(ItemRefused, match="not a row"):
+        list(spk.synthesise([SynthItem("a", "Bună.", speaker_id=N_SPK)], SAMPLING))
+    with pytest.raises(ValueError, match="needs speaker_id") as missing:  # a malformed request, not a refusal
         list(spk.synthesise([SynthItem("a", "Bună.")], SAMPLING))
+    assert not isinstance(missing.value, ItemRefused)
     (by_code,) = spk.synthesise([SynthItem("a", "Bună.", speaker=a)], SAMPLING)
     (by_row,) = spk.synthesise([SynthItem("a", "Bună.", speaker_id=spk.export.speaker_ids[a])], SAMPLING)
     assert np.array_equal(by_code.mel, by_row.mel)
@@ -273,8 +297,9 @@ def test_none_export_refuses_any_stress_override(exports, variant):
     row = b.export.speaker_row(code)
     for override in ((StressTarget("joacă", JOA_CA, 1),), ()):
         item = SynthItem("s", JOACA, speaker_id=row, speaker=code, stress_override=override)
-        with pytest.raises(ValueError, match="stress_mode='none'"):
+        with pytest.raises(ItemRefused, match="stress_mode='none'") as refused:
             list(b.synthesise([item], SAMPLING))
+        assert isinstance(refused.value.__cause__, StressOverrideRefused)
 
 
 @needs_manifest
@@ -294,11 +319,145 @@ def test_stress_override_path(exports, variant):
         assert moved_tokens == tokens and moved_stress != stress
     else:  # only the ˈ tokens move
         assert moved_tokens != tokens and len(moved_tokens) == len(tokens) and moved_stress == stress
-    # a bad override anywhere refuses the request before any item is synthesised
+    # a bad override refuses that item only: the items before it are yielded, then ItemRefused
     bad = SynthItem("t", JOACA, stress_override=(StressTarget("joacă", ("jo", "a", "că"), 2),))
-    outputs = b.synthesise([plain, bad], SAMPLING)
-    with pytest.raises(ValueError, match="one nucleus"):
+    outputs = b.synthesise([plain, bad, moved], SAMPLING)
+    assert np.array_equal(next(outputs).mel, a.mel)
+    with pytest.raises(ItemRefused, match="one nucleus") as refused:
         next(outputs)
+    assert isinstance(refused.value.__cause__, StressOverrideRefused)
     missing = SynthItem("t", JOACA, stress_override=(StressTarget("joc", ("joc",), 1),))
-    with pytest.raises(ValueError, match="not in the text"):
-        list(b.synthesise([plain, missing], SAMPLING))
+    with pytest.raises(ItemRefused, match="not in the text"):
+        list(b.synthesise([missing], SAMPLING))
+    with pytest.raises(StressOverrideRefused, match="not in the text"):  # encode itself raises the oracle's type
+        b.encode(JOACA, missing.stress_override)
+
+
+def _vocode(mel):  # ro_tts_infer's own test vocoder (tests/test_infer.py): any wav of the right length
+    return np.tanh(mel.mean(0)).repeat(256).astype(np.float32) * 0.1
+
+
+@needs_manifest
+@pytest.mark.parametrize("why", ["stress", "speaker"])
+def test_run_request_records_a_refused_item_and_carries_on(exports, tmp_path, why):
+    b = MatchaBackend()
+    b.load(exports["round1_marks"], device="cpu", dtype="float32")
+    good = SynthItem("good", JOACA, stress_override=(StressTarget("joacă", JOA_CA, 2),))
+    if why == "stress":
+        bad = SynthItem("bad", JOACA, stress_override=(StressTarget("joacă", ("jo", "a", "că"), 2),))
+    else:
+        bad = SynthItem("bad", JOACA, speaker="bas")  # a speaker on a single-speaker export
+    out = tmp_path / "req"
+    request = SynthRequest(
+        model=None, backend="matcha", items="test", items_sha256="0" * 64, sampling=SAMPLING, vocoder=None,
+        out_dir=str(out),
+    )  # fmt: skip
+    rec = run_request(b, [bad, good], request, code_commit="c", image_id="i", device="cpu", vocode=_vocode)
+
+    assert rec.n_items == 1 and rec.failures == {} and list(rec.refused) == ["bad"]
+    assert ("one nucleus" if why == "stress" else "no speaker ids") in rec.refused["bad"]
+    assert SynthRecord.model_validate_json((out / "synth.json").read_text()).refused == rec.refused
+    rows = [json.loads(line) for line in (out / "items.jsonl").read_text().splitlines()]
+    assert [r["item_id"] for r in rows] == ["good"] and rows[0]["n_samples"] > 0
+    assert sorted(p.name for p in (out / "audio").iterdir()) == ["good.wav"]
+    assert sorted(p.name for p in (out / "mels").iterdir()) == ["good.npy"]
+    (alone,) = b.synthesise([good], SAMPLING)  # the refusal changed nothing for the good item
+    assert np.array_equal(np.load(out / "mels" / "good.npy"), alone.mel)
+
+
+# --- per-item refusals without an export (no manifest needed) ------------------------------------------------
+
+
+def _export(n_spks, speaker_ids=None):
+    return Export(
+        Path("x.pt"), "0" * 64, 0, {}, {}, "ro-frontend-1", "marks", None, n_spks, speaker_ids or {}, None, {}
+    )
+
+
+MONO, MULTI = _export(1), _export(3, {"bas": 0, "cau": 1, "dcs": 2})
+
+
+@pytest.mark.parametrize(
+    ("export", "item", "match"),
+    [
+        (MONO, SynthItem("a", "x", speaker="bas"), "no speaker ids"),
+        (MONO, SynthItem("a", "x", speaker_id=0), "no speaker ids"),
+        (MULTI, SynthItem("a", "x", speaker_id=3), "not a row"),
+        (MULTI, SynthItem("a", "x", speaker_id=-1), "not a row"),
+        (MULTI, SynthItem("a", "x", speaker_id=True), "not a row"),
+        (MULTI, SynthItem("a", "x", speaker_id="1"), "not a row"),
+        (MULTI, SynthItem("a", "x", speaker="zzz"), "not in this export"),
+        (MULTI, SynthItem("a", "x", speaker_id=0, speaker="zzz"), "not in this export"),
+        (MULTI, SynthItem("a", "x", speaker_id=0, speaker="cau"), "is row 1, not speaker_id 0"),
+    ],
+)
+def test_speaker_refusals_are_item_refusals(export, item, match):
+    with pytest.raises(ItemRefused, match=match) as refused:
+        speaker_row(export, item)
+    assert isinstance(refused.value, ValueError)
+
+
+def test_valid_speakers_and_a_missing_speaker():
+    assert speaker_row(MONO, SynthItem("a", "x")) is None
+    assert speaker_row(MULTI, SynthItem("a", "x", speaker="cau")) == 1
+    assert speaker_row(MULTI, SynthItem("a", "x", speaker_id=2)) == 2
+    assert speaker_row(MULTI, SynthItem("a", "x", speaker_id=1, speaker="cau")) == 1
+    with pytest.raises(ValueError, match="needs speaker_id") as missing:
+        speaker_row(MULTI, SynthItem("a", "x"))
+    assert not isinstance(missing.value, ItemRefused)
+
+
+class _Stubbed(MatchaBackend):
+    """``synthesise`` with ``encode`` and ``_one`` stubbed (no model): ``errors`` maps a text to what encode raises."""
+
+    def __init__(self, errors):
+        super().__init__()
+        self.model, self.export, self.errors, self.encoded = object(), MONO, errors, []
+
+    def encode(self, text, stress_override=None):
+        self.encoded.append(text)
+        if text in self.errors:
+            raise self.errors[text]
+        return [1], [0]
+
+    def _one(self, item, row, enc, sampling):
+        return SynthOutput(item.item_id, np.zeros((80, 3), np.float32), None, 3)
+
+
+def _texts(*texts):
+    return [SynthItem(f"i{k}", t) for k, t in enumerate(texts)]
+
+
+def test_an_oracle_refusal_becomes_an_item_refusal_after_the_earlier_items():
+    cause = StressOverrideRefused("'joacă': syllables split espeak-ng's one nucleus")
+    b = _Stubbed({"bad": cause})
+    outputs = b.synthesise(_texts("ok", "bad", "later"), SAMPLING)
+    assert next(outputs).item_id == "i0"
+    with pytest.raises(ItemRefused, match="one nucleus") as refused:
+        next(outputs)
+    assert refused.value.__cause__ is cause and str(refused.value) == str(cause)
+    assert b.encoded == ["ok", "bad"]  # the item after the refused one was never touched
+
+
+@pytest.mark.parametrize("error", [ValueError("a bug"), RuntimeError("a bug"), KeyError("a bug")])
+def test_other_encode_errors_are_not_refusals(error):
+    with pytest.raises(type(error)) as raised:
+        list(_Stubbed({"x": error}).synthesise(_texts("x"), SAMPLING))
+    assert raised.value is error and not isinstance(raised.value, ItemRefused)
+
+
+def test_run_request_records_the_refusal_and_aborts_on_a_bug(tmp_path):
+    def request(name):
+        return SynthRequest(
+            model=None, backend="matcha", items="test", items_sha256="0" * 64, sampling=SAMPLING, vocoder=None,
+            out_dir=str(tmp_path / name),
+        )  # fmt: skip
+
+    b = _Stubbed({"bad": StressOverrideRefused("'joacă': not in the text")})
+    rec = run_request(b, _texts("bad", "ok"), request("r"), code_commit="c", image_id="i", device="cpu")
+    assert rec.n_items == 1 and rec.refused == {"i0": "'joacă': not in the text"}
+    assert [json.loads(line)["item_id"] for line in (tmp_path / "r" / "items.jsonl").read_text().splitlines()] == ["i1"]
+    b = _Stubbed({"bad": ValueError("a bug")})
+    with pytest.raises(ValueError, match="a bug"):
+        run_request(b, _texts("ok", "bad"), request("c"), code_commit="c", image_id="i", device="cpu")
+    assert not (tmp_path / "c" / "synth.json").exists()

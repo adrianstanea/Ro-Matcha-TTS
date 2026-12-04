@@ -11,8 +11,15 @@
 - H2.1 oracle stress (``SynthItem.stress_override``): the phonemes go through
   ``ro_tts_frontend.oracle.stress_override_phonemes`` before ``encode``, which moves the target words' primary
   marks (``marks``: the ˈ tokens move; ``factorised``: the stress ids move) and refuses an item it can't place,
-  and any override on a ``none`` export. Every item is encoded, and so validated, before any is synthesised.
-  Without an override the phonemes are passed through untouched;
+  and any override on a ``none`` export. Without an override the phonemes are passed through untouched;
+- per-item refusals: an item whose speaker the export lacks (a foreign or out-of-range ``speaker_id``, an
+  unknown ``speaker`` code, a code that disagrees with ``speaker_id``, any speaker on a single-speaker export)
+  or whose stress override the oracle refuses (``StressOverrideRefused``) raises
+  ``ro_tts_infer.backend.ItemRefused``, which ``run_request`` records under ``refused`` before carrying on
+  with the next item. Each item is validated in full (speaker row, encoding) before it is synthesised, so a
+  refused item leaves no output; for a list, the items before it have already been yielded. Anything else
+  (sampling the backend can't honour, a missing speaker on a speaker-id export, a bug) is not a refusal and
+  aborts the request;
 - noise: a ``torch.Generator`` seeded with ``item_seed(sampling.seed, item_id)``, drawn on the CPU in float32
   (``MatchaTTS.synthesise(generator=...)`` -> ``CFM.forward``); the global RNG is never used, and the model is
   built under ``torch.random.fork_rng`` so ``load`` leaves it untouched too;
@@ -40,8 +47,8 @@ from matcha.adapter import FRONTEND_NAME, MatchaAdapter
 from matcha.data.word_features import WordFeatureStore, check_item, stack_word_features
 from matcha.engine_config import MatchaRunConfig
 from ro_tts_frontend import FRONTEND_VERSION, RomanianPhonemizer, encode, normalize
-from ro_tts_frontend.oracle import stress_override_phonemes
-from ro_tts_infer.backend import item_seed
+from ro_tts_frontend.oracle import StressOverrideRefused, stress_override_phonemes
+from ro_tts_infer.backend import ItemRefused, item_seed
 from ro_tts_infer.contracts import SamplingSpec, StressTarget, SynthItem, SynthOutput
 from ro_tts_infer.export import Export, read_export
 
@@ -64,24 +71,32 @@ def check_sampling(sampling: SamplingSpec) -> None:
 
 
 def speaker_row(export: Export, item: SynthItem) -> int | None:
-    """The embedding row for ``item``: None for a single-speaker export (any speaker is refused), else a valid
-    row (``speaker_id``, or the row of ``speaker``); a ``speaker`` code must agree with ``speaker_id``."""
+    """The embedding row for ``item``: None for a single-speaker export, else a valid row (``speaker_id``, or the
+    row of ``speaker``). ``ItemRefused`` for a speaker the export can't honour: any speaker on a single-speaker
+    export, a ``speaker_id`` that isn't a row, a ``speaker`` code the export lacks, or a code that disagrees with
+    ``speaker_id``. A speaker-id export given neither is a malformed request (ValueError), not a refusal."""
     if export.n_spks <= 1:
         if item.speaker_id is not None or item.speaker is not None:
             got = f"{item.speaker_id!r}/{item.speaker!r}"
-            raise ValueError(f"{item.item_id}: this export has no speaker ids; got speaker_id/speaker {got}")
+            raise ItemRefused(f"{item.item_id}: this export has no speaker ids; got speaker_id/speaker {got}")
         return None
     row = item.speaker_id
     if row is None:
         if item.speaker is None:
             raise ValueError(f"{item.item_id}: a speaker-id export needs speaker_id or speaker")
-        return export.speaker_row(item.speaker)  # KeyError for a code the export lacks
+        return _code_row(export, item)
     if isinstance(row, bool) or not isinstance(row, int) or not 0 <= row < export.n_spks:
-        raise IndexError(f"{item.item_id}: speaker_id {row!r} is not a row of this export (n_spks={export.n_spks})")
-    if item.speaker is not None and export.speaker_row(item.speaker) != row:
-        code_row = export.speaker_row(item.speaker)
-        raise ValueError(f"{item.item_id}: speaker {item.speaker!r} is row {code_row}, not speaker_id {row}")
+        raise ItemRefused(f"{item.item_id}: speaker_id {row!r} is not a row of this export (n_spks={export.n_spks})")
+    if item.speaker is not None and (code_row := _code_row(export, item)) != row:
+        raise ItemRefused(f"{item.item_id}: speaker {item.speaker!r} is row {code_row}, not speaker_id {row}")
     return row
+
+
+def _code_row(export: Export, item: SynthItem) -> int:
+    try:
+        return export.speaker_row(item.speaker)
+    except KeyError as exc:  # a code the export lacks
+        raise ItemRefused(f"{item.item_id}: {exc.args[0]}") from exc
 
 
 class MatchaBackend:
@@ -146,7 +161,8 @@ class MatchaBackend:
 
     def encode(self, text: str, stress_override: Sequence[StressTarget] | None = None) -> tuple[list[int], list[int]]:
         """Token and stress ids for ``text``, as the training data path builds them from the manifest; with
-        ``stress_override``, the H2.1 oracle stress of the target words (ValueError if it can't be placed)."""
+        ``stress_override``, the H2.1 oracle stress of the target words (``StressOverrideRefused`` if it can't be
+        placed)."""
         phonemes = self._phonemizer([normalize(text)])[0]
         mode = self.export.stress_mode
         phonemes = stress_override_phonemes(text, phonemes, stress_override, mode, phonemize=self._phonemizer)
@@ -157,11 +173,18 @@ class MatchaBackend:
         if self.model is None:
             raise RuntimeError("load() an export first")
         check_sampling(sampling)
-        # refuse a bad item (speaker, stress override) before synthesising any
-        rows = [speaker_row(self.export, it) for it in items]
-        encoded = [self.encode(it.text, it.stress_override) for it in items]
-        for item, row, enc in zip(items, rows, encoded, strict=True):
+        for item in items:  # each item is validated in full before it is synthesised
+            row, enc = self._prepare(item)
             yield self._one(item, row, enc, sampling)
+
+    def _prepare(self, item: SynthItem) -> tuple[int | None, tuple[list[int], list[int]]]:
+        """The item's speaker row and encoding; ``ItemRefused`` if the item is deliberately refused."""
+        row = speaker_row(self.export, item)
+        try:
+            enc = self.encode(item.text, item.stress_override)
+        except StressOverrideRefused as exc:
+            raise ItemRefused(str(exc)) from exc
+        return row, enc
 
     def _one(
         self, item: SynthItem, row: int | None, enc: tuple[list[int], list[int]], sampling: SamplingSpec
