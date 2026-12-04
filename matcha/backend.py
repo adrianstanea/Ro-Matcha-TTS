@@ -1,0 +1,153 @@
+"""Matcha-TTS synthesis backend for ``ro_tts_infer`` (M4b; the ``SynthBackend`` protocol of ro_tts_infer 0858e58).
+
+``load`` reads a contract-tier export (``ro_tts.export/1``, written by ``ro_tts_train.Engine`` with
+:meth:`matcha.adapter.MatchaAdapter.export_state`) and rebuilds the model through the fork's own
+``MatchaRunConfig`` and adapter (Hydra instantiation, as training does), ``strict=True``, in eval mode.
+``synthesise`` runs one item at a time:
+
+- text: ``ro_tts_frontend.normalize`` -> ``RomanianPhonemizer`` -> ``encode(stress_mode, add_blank, blank_id=0)``,
+  exactly the manifest phonemes (``ro_tts_data.manifest``) and ``TextMelDataset.get_datapoint`` that training
+  used. ``factorised`` stress ids are espeak-ng's marks split off by ``split_stress`` (no external labels);
+- noise: a ``torch.Generator`` seeded with ``item_seed(sampling.seed, item_id)``, drawn on the CPU in float32
+  (``MatchaTTS.synthesise(generator=...)`` -> ``CFM.forward``); the global RNG is never used, and the model is
+  built under ``torch.random.fork_rng`` so ``load`` leaves it untouched too;
+- sampler: the fixed-step Euler ODE solver (``cfm.solver: euler``), ``nfe`` = ``n_timesteps``; ``temperature``
+  scales the initial noise, ``z = eps * temperature`` (upstream Matcha); ``length_scale`` is 1;
+- output: Matcha trains on ``(mel - mean) / std`` (``mel_normalisation`` kind ``mean_std``), so the decoder
+  output is mapped back with ``mel * std + mean`` (Matcha's ``denormalize``) using the export's values, which
+  must equal the model's ``mel_mean``/``mel_std`` buffers: a contract log-mel, float32 ``(80, T)``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from matcha.adapter import FRONTEND_NAME, MatchaAdapter
+from matcha.engine_config import MatchaRunConfig
+from ro_tts_frontend import FRONTEND_VERSION, RomanianPhonemizer, encode, normalize
+from ro_tts_infer.backend import item_seed
+from ro_tts_infer.contracts import SamplingSpec, SynthItem, SynthOutput
+from ro_tts_infer.export import Export, read_export
+
+SUPPORTED_FRONTEND = (FRONTEND_NAME, "ro-frontend-1")
+STRESS_MODES = frozenset({"none", "marks", "factorised"})
+SOLVERS = frozenset({"native", "euler"})  # native = the model's own solver, Euler (cfm.solver)
+
+
+def check_sampling(sampling: SamplingSpec) -> None:
+    """Refuse what this sampler can't honour, instead of silently ignoring it."""
+    if sampling.solver not in SOLVERS:
+        raise ValueError(f"Matcha samples with the Euler solver; solver {sampling.solver!r} is not supported")
+    if sampling.nfe is None:
+        raise ValueError("Matcha needs an explicit nfe (n_timesteps)")
+    if sampling.temperature is None:
+        raise ValueError("Matcha needs an explicit temperature (the noise scale)")
+    unused = [k for k in ("cfg_strength", "sway_coef", "top_k", "top_p") if getattr(sampling, k) is not None]
+    if unused:
+        raise ValueError(f"Matcha has no {sorted(unused)}")
+
+
+def speaker_row(export: Export, item: SynthItem) -> int | None:
+    """The embedding row for ``item``: None for a single-speaker export (any speaker is refused), else a valid
+    row (``speaker_id``, or the row of ``speaker``); a ``speaker`` code must agree with ``speaker_id``."""
+    if export.n_spks <= 1:
+        if item.speaker_id is not None or item.speaker is not None:
+            got = f"{item.speaker_id!r}/{item.speaker!r}"
+            raise ValueError(f"{item.item_id}: this export has no speaker ids; got speaker_id/speaker {got}")
+        return None
+    row = item.speaker_id
+    if row is None:
+        if item.speaker is None:
+            raise ValueError(f"{item.item_id}: a speaker-id export needs speaker_id or speaker")
+        return export.speaker_row(item.speaker)  # KeyError for a code the export lacks
+    if isinstance(row, bool) or not isinstance(row, int) or not 0 <= row < export.n_spks:
+        raise IndexError(f"{item.item_id}: speaker_id {row!r} is not a row of this export (n_spks={export.n_spks})")
+    if item.speaker is not None and export.speaker_row(item.speaker) != row:
+        code_row = export.speaker_row(item.speaker)
+        raise ValueError(f"{item.item_id}: speaker {item.speaker!r} is row {code_row}, not speaker_id {row}")
+    return row
+
+
+class MatchaBackend:
+    name = "matcha"
+    output = "mel"
+    native_sr = 22050
+
+    def __init__(self) -> None:
+        self.export: Export | None = None
+        self.cfg: MatchaRunConfig | None = None
+        self.model = None
+        self.device = torch.device("cpu")
+        self._mean = self._std = None
+        self._phonemizer = None
+
+    def load(self, export: Path | None, *, device: str, dtype: str) -> None:
+        if export is None:
+            raise ValueError("Matcha synthesises from an export; got None")
+        if dtype != "float32":
+            raise ValueError(f"dtype {dtype!r}: Matcha samples in fp32 here (no fp16 inference gate has been run)")
+        exp = read_export(Path(export))  # format, frontend name, mel contract, speaker map consistency
+        if (FRONTEND_NAME, exp.frontend_version) != SUPPORTED_FRONTEND or FRONTEND_VERSION != exp.frontend_version:
+            raise ValueError(
+                f"export frontend {exp.frontend_version!r} (installed {FRONTEND_VERSION!r}); this backend reproduces "
+                f"{SUPPORTED_FRONTEND[1]!r} only"
+            )
+        if exp.stress_mode not in STRESS_MODES:
+            raise ValueError(f"unknown stress_mode {exp.stress_mode!r}")
+        norm = exp.mel_normalisation
+        if norm.kind != "mean_std" or not isinstance(norm.mean, float) or not isinstance(norm.std, float):
+            raise ValueError(f"Matcha exports carry scalar mean_std normalisation, got {norm}")
+        cfg = MatchaRunConfig.model_validate(exp.config)  # extra="forbid": a config this fork doesn't know is refused
+        if cfg.data.stress_mode != exp.stress_mode:
+            raise ValueError(f"config stress_mode {cfg.data.stress_mode!r} != export {exp.stress_mode!r}")
+        with torch.random.fork_rng(devices=[]):  # module init draws from the global RNG; restore it after
+            model = MatchaAdapter(cfg, speakers=exp.speaker_map).build_model()
+        model.load_state_dict(exp.state_dict, strict=True)
+        n_rows = model.spk_emb.num_embeddings if exp.n_spks > 1 else 1
+        if n_rows != exp.n_spks:
+            raise ValueError(f"the model has {n_rows} speaker rows, the export says n_spks={exp.n_spks}")
+        mean, std = torch.tensor(norm.mean, dtype=torch.float32), torch.tensor(norm.std, dtype=torch.float32)
+        if not (torch.equal(model.mel_mean.float(), mean) and torch.equal(model.mel_std.float(), std)):
+            raise ValueError("the export's mel_normalisation disagrees with the model's mel_mean/mel_std buffers")
+        self.device = torch.device(device)
+        self.model = model.to(self.device).eval()
+        self._mean, self._std = mean.to(self.device), std.to(self.device)
+        self.export, self.cfg = exp, cfg
+        self._phonemizer = RomanianPhonemizer()
+
+    def encode(self, text: str) -> tuple[list[int], list[int]]:
+        """Token and stress ids for ``text``, as the training data path builds them from the manifest."""
+        phonemes = self._phonemizer([normalize(text)])[0]
+        enc = encode(phonemes, text, stress_mode=self.export.stress_mode, add_blank=self.cfg.data.add_blank, blank_id=0)
+        return enc.tokens, enc.stress
+
+    def synthesise(self, items: Sequence[SynthItem], sampling: SamplingSpec) -> Iterator[SynthOutput]:
+        if self.model is None:
+            raise RuntimeError("load() an export first")
+        check_sampling(sampling)
+        rows = [speaker_row(self.export, it) for it in items]  # refuse a bad item before synthesising any
+        for item, row in zip(items, rows, strict=True):
+            yield self._one(item, row, sampling)
+
+    def _one(self, item: SynthItem, row: int | None, sampling: SamplingSpec) -> SynthOutput:
+        tokens, stress = self.encode(item.text)
+        if not tokens:
+            return SynthOutput(item.item_id, np.zeros((80, 0), np.float32), None, 0, failure="empty")
+        x = torch.tensor([tokens], dtype=torch.long, device=self.device)
+        x_lengths = torch.tensor([len(tokens)], dtype=torch.long, device=self.device)
+        s = torch.tensor([stress], dtype=torch.long, device=self.device)
+        spks = None if row is None else torch.tensor([row], dtype=torch.long, device=self.device)
+        generator = torch.Generator().manual_seed(item_seed(sampling.seed, item.item_id))
+        out = self.model.synthesise(
+            x, x_lengths, n_timesteps=sampling.nfe, temperature=sampling.temperature, spks=spks, length_scale=1.0,
+            stress=s, generator=generator,
+        )  # fmt: skip
+        mel = out["decoder_outputs"][0] * self._std + self._mean  # undo mean_std: a contract log-mel
+        mel = np.ascontiguousarray(mel.to("cpu", torch.float32).numpy())
+        # the only model signal: no frame was aligned to any token (zero duration sum)
+        failure = "empty" if float(out["attn"].sum()) == 0 else None
+        return SynthOutput(item.item_id, mel, None, int(mel.shape[1]), failure=failure)

@@ -30,7 +30,7 @@ class BASECFM(torch.nn.Module, ABC):
         self.estimator = None
 
     @torch.inference_mode()
-    def forward(self, mu, mask, n_timesteps, temperature=1.0, spks=None, cond=None):
+    def forward(self, mu, mask, n_timesteps, temperature=1.0, spks=None, cond=None, generator=None):
         """Forward diffusion
 
         Args:
@@ -43,12 +43,19 @@ class BASECFM(torch.nn.Module, ABC):
             spks (torch.Tensor, optional): speaker ids. Defaults to None.
                 shape: (batch_size, spk_emb_dim)
             cond: Not used but kept for future purposes
+            generator (torch.Generator, optional): inference only (ro_tts_infer backends). When given, the
+                noise is drawn from it on the CPU in float32 and then moved to mu's device and dtype, so the
+                global RNG is never touched. None (the default) draws ``torch.randn_like`` as before, unchanged.
 
         Returns:
             sample: generated mel-spectrogram
                 shape: (batch_size, n_feats, mel_timesteps)
         """
-        z = torch.randn_like(mu) * temperature
+        if generator is None:
+            z = torch.randn_like(mu) * temperature
+        else:
+            noise = torch.randn(mu.shape, generator=generator, dtype=torch.float32, device="cpu")
+            z = noise.to(device=mu.device, dtype=mu.dtype) * temperature
         t_span = torch.linspace(0, 1, n_timesteps + 1, device=mu.device)
         return self.solve_euler(z, t_span=t_span, mu=mu, mask=mask, spks=spks, cond=cond)
 
