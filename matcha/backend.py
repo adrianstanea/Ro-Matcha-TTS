@@ -7,11 +7,21 @@
 
 - text: ``ro_tts_frontend.normalize`` -> ``RomanianPhonemizer`` -> ``encode(stress_mode, add_blank, blank_id=0)``,
   exactly the manifest phonemes (``ro_tts_data.manifest``) and ``TextMelDataset.get_datapoint`` that training
-  used. ``factorised`` stress ids are espeak-ng's marks split off by ``split_stress`` (no external labels);
+  used;
+- S2 stress (``factorised``): an export trained on A4 labels (research/26 A4; ``frontend.stress_labeller``) gets
+  its stress ids from the A4 labeller run on the item text (``ro_tts_frontend.s2_labels.encode_labelled``), as the
+  training data path took them from the sidecar; the tokens are ``encode``'s. New text has no sidecar row, so the
+  backend needs the labeller itself: ``MatchaBackend(stress_labeller=StressLabeller(RoLex, tagger[, phonemizer]))``
+  (the pattern of the word-feature source below), and ``load`` refuses such an export without one, or with one
+  whose header differs from the export's (labeller id, RoLEX sha256, tagger, espeak-ng version, ro_canon,
+  frontend). An export without ``stress_labeller`` (the tests' ``espeak_legacy`` hatch) keeps espeak-ng's marks
+  split off by ``split_stress`` and refuses a labeller. Interface gap: ``ro_tts_infer``'s ``Export`` doesn't carry
+  ``frontend.stress_labeller``, so ``load`` reads it from the export file itself (memory-mapped);
 - H2.1 oracle stress (``SynthItem.stress_override``): the phonemes go through
   ``ro_tts_frontend.oracle.stress_override_phonemes`` before ``encode``, which moves the target words' primary
   marks (``marks``: the ˈ tokens move; ``factorised``: the stress ids move) and refuses an item it can't place,
-  and any override on a ``none`` export. Without an override the phonemes are passed through untouched;
+  and any override on a ``none`` export. Without an override the phonemes are passed through untouched. On an
+  A4-labelled export the target words keep the oracle's stress and every other word gets its label;
 - per-item refusals: an item whose speaker the export lacks (a foreign or out-of-range ``speaker_id``, an
   unknown ``speaker`` code, a code that disagrees with ``speaker_id``, any speaker on a single-speaker export)
   or whose stress override the oracle refuses (``StressOverrideRefused``) raises
@@ -48,6 +58,7 @@ from matcha.data.word_features import WordFeatureStore, check_item, stack_word_f
 from matcha.engine_config import MatchaRunConfig
 from ro_tts_frontend import FRONTEND_VERSION, RomanianPhonemizer, encode, normalize
 from ro_tts_frontend.oracle import StressOverrideRefused, stress_override_phonemes
+from ro_tts_frontend.s2_labels import StressLabeller, encode_labelled
 from ro_tts_infer.backend import ItemRefused, item_seed
 from ro_tts_infer.contracts import SamplingSpec, StressTarget, SynthItem, SynthOutput
 from ro_tts_infer.export import Export, read_export
@@ -92,6 +103,35 @@ def speaker_row(export: Export, item: SynthItem) -> int | None:
     return row
 
 
+def export_stress_labeller(path: Path) -> dict | None:
+    """``frontend.stress_labeller`` of an export file (None if absent). ``read_export`` doesn't carry it, so the
+    file is opened again, memory-mapped: the weights aren't read."""
+    raw = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    return (raw.get("frontend") or {}).get("stress_labeller")
+
+
+def check_stress_labeller(cfg: MatchaRunConfig, meta: dict | None, labeller: StressLabeller | None) -> bool:
+    """Whether the export is A4-labelled; refuses an export whose config and ``frontend.stress_labeller`` disagree,
+    a labelled export without a matching labeller, and a labeller for an export that has none."""
+    want = cfg.data.stress_labels
+    if (want is None) != (meta is None):
+        raise ValueError("the export's frontend.stress_labeller and its config's data.stress_labels disagree")
+    if meta is None:
+        if labeller is not None:
+            raise ValueError("this export was not trained on A4 stress labels; don't pass a stress_labeller")
+        return False
+    if meta.get("sha256") != want.sha256:
+        raise ValueError(f"stress_labeller sha256 {meta.get('sha256')!r} != the config's sidecar {want.sha256}")
+    if labeller is None:
+        raise ValueError(
+            "this export's stress ids come from the A4 labeller (research/26 A4; frontend.stress_labeller id "
+            f"{meta.get('id')!r}): construct MatchaBackend(stress_labeller=StressLabeller(<RoLEX>, <tagger>)) with "
+            "the RoLEX file and tagger it was trained with (interface gap: ro_tts_infer has no labeller source)"
+        )
+    labeller.check_export(meta)
+    return True
+
+
 def _code_row(export: Export, item: SynthItem) -> int:
     try:
         return export.speaker_row(item.speaker)
@@ -104,9 +144,14 @@ class MatchaBackend:
     output = "mel"
     native_sr = 22050
 
-    def __init__(self, word_features: WordFeatureStore | None = None) -> None:
-        """``word_features``: the per-item feature source an H3.1 export needs (see the module docstring)."""
+    def __init__(
+        self, word_features: WordFeatureStore | None = None, stress_labeller: StressLabeller | None = None
+    ) -> None:
+        """``word_features``: the per-item feature source an H3.1 export needs; ``stress_labeller``: the A4 labeller
+        an export trained on A4 stress labels needs (see the module docstring)."""
         self.word_features = word_features
+        self.stress_labeller = stress_labeller
+        self._labelled = False
         self.export: Export | None = None
         self.cfg: MatchaRunConfig | None = None
         self.model = None
@@ -133,6 +178,7 @@ class MatchaBackend:
         cfg = MatchaRunConfig.model_validate(exp.config)  # extra="forbid": a config this fork doesn't know is refused
         if cfg.data.stress_mode != exp.stress_mode:
             raise ValueError(f"config stress_mode {cfg.data.stress_mode!r} != export {exp.stress_mode!r}")
+        labelled = check_stress_labeller(cfg, export_stress_labeller(Path(export)), self.stress_labeller)
         dim = cfg.model.word_features.dim
         if dim > 0 and self.word_features is None:
             raise ValueError(
@@ -156,7 +202,7 @@ class MatchaBackend:
         self.device = torch.device(device)
         self.model = model.to(self.device).eval()
         self._mean, self._std = mean.to(self.device), std.to(self.device)
-        self.export, self.cfg = exp, cfg
+        self.export, self.cfg, self._labelled = exp, cfg, labelled
         self._phonemizer = RomanianPhonemizer()
 
     def encode(self, text: str, stress_override: Sequence[StressTarget] | None = None) -> tuple[list[int], list[int]]:
@@ -166,7 +212,12 @@ class MatchaBackend:
         phonemes = self._phonemizer([normalize(text)])[0]
         mode = self.export.stress_mode
         phonemes = stress_override_phonemes(text, phonemes, stress_override, mode, phonemize=self._phonemizer)
-        enc = encode(phonemes, text, stress_mode=mode, add_blank=self.cfg.data.add_blank, blank_id=0)
+        add_blank = self.cfg.data.add_blank
+        if self._labelled:  # S2 on A4 labels: the labeller's stress, the oracle's on override targets
+            labels = self.stress_labeller.labels(text)
+            enc = encode_labelled(text, phonemes, labels, targets=stress_override, add_blank=add_blank, blank_id=0)
+        else:
+            enc = encode(phonemes, text, stress_mode=mode, add_blank=add_blank, blank_id=0)
         return enc.tokens, enc.stress
 
     def synthesise(self, items: Sequence[SynthItem], sampling: SamplingSpec) -> Iterator[SynthOutput]:

@@ -103,9 +103,14 @@ def test_run_level_overrides_need_no_plus(tmp_path):
         cfg("experiment=round1", "adapt=sgs_10", "engine.init_from=/a.pt", "engine.init_from_sha256=abc")
 
 
+# round2_s2 here: espeak-ng's stress through the tests-only hatch (untracked), so the export has no stress_labeller
+# (an A4 export's metadata is tested in tests/test_s2_labels.py)
+LEGACY_S2 = {"round2_s2": ["+data.stress_labels_source=espeak_legacy", "engine.experiment=null"]}
+
+
 @pytest.mark.parametrize("arm, stress", [("round1", "none"), ("round1_marks", "marks"), ("round2_s2", "factorised")])
 def test_export_state_default_arms(arm, stress):
-    c = cfg(f"experiment={arm}")
+    c = cfg(f"experiment={arm}", *LEGACY_S2.get(arm, []))
     state = roundtrip(MatchaAdapter(c).export_state())
     stats = c.data.data_statistics
     assert state == {
@@ -160,7 +165,7 @@ def test_check_init_refusals(plain_base, spk_base, tmp_path):
     with pytest.raises(ValueError, match="has a speaker map"):
         plain.check_init(spk_base)
     with pytest.raises(RuntimeError, match="stress_emb"):  # n_stress: the strict dry-run load
-        MatchaAdapter(cfg("experiment=round2_s2", *adapt)).check_init(plain_base)
+        MatchaAdapter(cfg("experiment=round2_s2", *adapt, *LEGACY_S2["round2_s2"])).check_init(plain_base)
     spk = MatchaAdapter(cfg("experiment=round1_spk", *adapt), speakers=smap("bas"))
     with pytest.raises(ValueError, match="has no speaker map"):
         spk.check_init(plain_base)

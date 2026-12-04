@@ -47,13 +47,21 @@ class TextMelDataModule(LightningDataModule):
         stress_mode=None,
         speaker_map=None,
         word_features=None,
+        stress_labels=None,
+        stress_labels_source=None,
     ):
         """``speaker_map`` (R1-spk, manifests only): speaker -> id (``ro_tts_data.speakers.SpeakerMap.index``),
         passed by the engine path at instantiation, not set in the Hydra data config.
 
         ``word_features`` (H3.1 B1, manifests only): the validated ``data.word_features`` block
         (``matcha.engine_config.WordFeaturesData``); its ``train_shard``/``valid_shard`` are read by utterance id
-        and must carry its ``cache_key``. None (every other arm) changes nothing."""
+        and must carry its ``cache_key``. None (every other arm) changes nothing.
+
+        ``stress_labels`` (S2, research/26 A4; manifests only): the validated ``data.stress_labels`` block
+        (``matcha.engine_config.StressLabelsData``, ``{sidecar, sha256}``). The sidecar is read once in ``setup``
+        (its sha256 checked) and both datasets take their factorised stress ids from its word labels; every manifest
+        utterance must be in it. ``stress_labels_source`` (``espeak_legacy``, tests and gates only) keeps espeak-ng's
+        stress; it is validated by ``MatchaRunConfig`` and changes nothing here."""
         super().__init__()
 
         # this line allows to access init params with 'self.hparams' attribute
@@ -69,6 +77,11 @@ class TextMelDataModule(LightningDataModule):
         # load and split datasets only if not loaded already
         wf = self.hparams.word_features
         stores = (None, None)
+        labels = None
+        if self.hparams.stress_labels is not None:
+            from ro_tts_frontend.s2_labels import StressLabelStore  # pylint: disable=import-outside-toplevel
+
+            labels = StressLabelStore.load(self.hparams.stress_labels["sidecar"], self.hparams.stress_labels["sha256"])
         if wf is not None:
             stores = tuple(
                 SafetensorsWordFeatureStore(wf[k], cache_key=wf["cache_key"]) for k in ("train_shard", "valid_shard")
@@ -92,6 +105,7 @@ class TextMelDataModule(LightningDataModule):
             stress_mode=self.hparams.stress_mode,
             speaker_ids=self.hparams.speaker_map,
             word_store=stores[0],
+            stress_labels=labels,
         )
         self.validset = TextMelDataset(  # pylint: disable=attribute-defined-outside-init
             self.hparams.valid_filelist_path,
@@ -111,6 +125,7 @@ class TextMelDataModule(LightningDataModule):
             stress_mode=self.hparams.stress_mode,
             speaker_ids=self.hparams.speaker_map,
             word_store=stores[1],
+            stress_labels=labels,
         )
 
     def train_dataloader(self):
@@ -187,7 +202,10 @@ class TextMelDataset(torch.utils.data.Dataset):
         stress_mode=None,
         speaker_ids=None,
         word_store=None,
+        stress_labels=None,
     ):
+        # S2 (research/26 A4): `stress_labels` (ro_tts_frontend.s2_labels.StressLabelStore) gives each manifest row's
+        # factorised stress ids from its A4 word labels (tokens unchanged); every row must be in it. None: espeak-ng's.
         # H3.1 B1: `word_store` (matcha.data.word_features.WordFeatureStore) gives each manifest row's contextual
         # word features and per-token word index by the row's `id`; None (every other arm) changes nothing.
         if word_store is not None and not str(filelist_path).endswith(".jsonl"):
@@ -212,6 +230,11 @@ class TextMelDataset(torch.utils.data.Dataset):
         else:
             self.filepaths_and_text = parse_filelist(filelist_path)
             self.stress_mode = None
+        if stress_labels is not None:
+            if not self.manifest or self.stress_mode != "factorised":
+                raise ValueError("A4 stress labels need a .jsonl manifest and stress_mode factorised")
+            stress_labels.check_manifest(self.filepaths_and_text)  # a missing utterance raises here
+        self.stress_labels = stress_labels
         self.n_spks = n_spks
         self.speaker_ids = speaker_ids
         self.cleaners = cleaners
@@ -237,9 +260,14 @@ class TextMelDataset(torch.utils.data.Dataset):
             from ro_tts_frontend import encode  # pylint: disable=import-outside-toplevel
 
             row = filepath_and_text
-            enc = encode(
-                row["phonemes"], row["text"], stress_mode=self.stress_mode, add_blank=self.add_blank, blank_id=0
-            )
+            if self.stress_labels is not None:
+                enc = self.stress_labels.encode(
+                    row["id"], row["phonemes"], row["text"], add_blank=self.add_blank, blank_id=0
+                )
+            else:
+                enc = encode(
+                    row["phonemes"], row["text"], stress_mode=self.stress_mode, add_blank=self.add_blank, blank_id=0
+                )
             text = torch.IntTensor(enc.tokens)
             point = {
                 "x": text,

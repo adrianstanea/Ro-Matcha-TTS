@@ -39,6 +39,11 @@ def fingerprint(model: torch.nn.Module) -> str:
     return h.hexdigest()
 
 
+# A4 (research/26): round2_s2 must name its stress-label sidecar. The model is built without reading it, so any
+# sidecar config gives the same initial weights (the expected values are unchanged).
+S2_LABELS = {"round2_s2": ["data.stress_labels={sidecar:'/store/stress/labels.jsonl',sha256:'" + "0" * 64 + "'}"]}
+
+
 def build(arm: str) -> torch.nn.Module:
     from accelerate.utils import set_seed
     from hydra import compose, initialize_config_dir
@@ -47,7 +52,7 @@ def build(arm: str) -> torch.nn.Module:
     from matcha.train_engine import load_config
 
     with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base="1.3"):
-        cfg = load_config(compose("train_engine.yaml", overrides=[f"experiment={arm}", f"seed={SEED}"]))
+        cfg = load_config(compose("train_engine.yaml", overrides=[f"experiment={arm}", f"seed={SEED}", *S2_LABELS.get(arm, [])]))
     set_seed(cfg.seed)
     return MatchaAdapter(cfg).build_model()
 

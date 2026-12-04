@@ -33,6 +33,14 @@ CRITERIA (fixed before the backend was first run):
   before a refused one are yielded and the ones after it are never encoded. Through ``ro_tts_infer.run.
   run_request``, a request with one good and one refused item writes one output and records one refusal in
   synth.json, without aborting; the good item's mel equals that of a request with it alone.
+- S2 on A4 labels (research/26 A4, added with contract/s2-labels): the ``factorised`` export above uses the
+  tests-only ``espeak_legacy`` hatch (espeak-ng's stress, as before A4). A round2_s2 export trained on a synthetic
+  A4 sidecar records ``frontend.stress_labeller`` = the sidecar's ``{id, sha256, header}``; ``load`` refuses it
+  without a labeller, with a labeller whose RoLEX or tagger differs, with ``stress_labeller`` and the config
+  disagreeing (removed, or another sha256); a labeller is refused for an export without A4 labels. With the
+  matching labeller, ``encode(text)`` gives exactly the tokens and stress ids the training dataset builds from
+  the sidecar for the training rows (tokens equal to espeak-ng's path, stress ids following the labels), an
+  oracle override still moves the target word's stress, and ``check_backend(..., check_stress=True)`` passes.
 """
 
 import json
@@ -80,7 +88,11 @@ SAMPLING = SamplingSpec(seed=7, nfe=4, temperature=0.667)
 VARIANTS = {
     "round1": ["experiment=round1"],
     "round1_marks": ["experiment=round1_marks"],
-    "factorised": ["experiment=round1", "data.stress_mode=factorised", "model.n_stress=3"],
+    # espeak-ng's own stress through the tests-only hatch (A4 refuses factorised without labels on tracked runs)
+    "factorised": [
+        "experiment=round1", "data.stress_mode=factorised", "model.n_stress=3",
+        "+data.stress_labels_source=espeak_legacy", "engine.experiment=null",
+    ],
     "round1_spk": ["experiment=round1_spk", f"data.n_spks={N_SPK}"],
 }
 
@@ -146,8 +158,9 @@ def _val_rows():
     return [json.loads(line) for line in VAL.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def make_export(root: Path, variant: str) -> Path:
-    """A genuine ro_tts.export/1 file: matcha.train_engine, tiny dims, 2 steps on 4 real round1 rows, CPU fp32."""
+def make_export(root: Path, variant: str, *extra: str) -> Path:
+    """A genuine ro_tts.export/1 file: matcha.train_engine, tiny dims, 2 steps on 4 real round1 rows, CPU fp32.
+    ``extra`` replaces the variant's own overrides when given."""
     rows = _val_rows()
     if variant == "round1_spk":  # one row from each of N_SPK speakers, so the map has N_SPK ids
         by_spk = defaultdict(list)
@@ -159,7 +172,7 @@ def make_export(root: Path, variant: str) -> Path:
     train = root / "train.jsonl"
     _write(train, rows)
     overrides = [
-        *VARIANTS[variant], "seed=3", f"data.train_filelist_path={train}", f"data.valid_filelist_path={train}",
+        *(extra or VARIANTS[variant]), "seed=3", f"data.train_filelist_path={train}", f"data.valid_filelist_path={train}",
         "data.batch_size=2", "data.num_workers=0", *TINY, "engine.max_steps=2", "engine.log_every=1",
         "engine.validation_every=0", f"run_root={root}", "run_label=run", "engine.mixed_precision=no",
     ]  # fmt: skip
@@ -461,3 +474,107 @@ def test_run_request_records_the_refusal_and_aborts_on_a_bug(tmp_path):
     with pytest.raises(ValueError, match="a bug"):
         run_request(b, _texts("ok", "bad"), request("c"), code_commit="c", image_id="i", device="cpu")
     assert not (tmp_path / "c" / "synth.json").exists()
+
+
+# --- S2 on A4 stress labels (research/26 A4) ----------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def a4(tmp_path_factory):
+    """A round2_s2 export trained on a synthetic A4 sidecar: first-vowel RoLEX over the training rows and the
+    oracle text, the word tagger, no espeak-ng fallback (ro_tts_frontend.testing)."""
+    from ro_tts_frontend.testing import first_vowel_rolex, write_test_sidecar
+
+    root = tmp_path_factory.mktemp("round2_s2_a4")
+    rows = _val_rows()[:4]
+    lex = first_vowel_rolex([r["text"] for r in rows] + [JOACA], root / "rolex.txt")
+    sidecar = root / "labels.jsonl"
+    sha = write_test_sidecar(rows, sidecar, lex)
+    labels = f"data.stress_labels={{sidecar:'{sidecar}',sha256:'{sha}'}}"
+    path = make_export(root, "s2_a4", "experiment=round2_s2", labels)
+    return {"export": path, "lex": lex, "rows": rows, "sidecar": sidecar, "sha": sha, "manifest": root / "train.jsonl"}
+
+
+def _labeller(lex, tagger=None):
+    from ro_tts_frontend.s2_labels import StressLabeller
+    from ro_tts_frontend.testing import WordTagger
+
+    return StressLabeller(lex, tagger or WordTagger())
+
+
+@needs_manifest
+def test_a4_export_records_the_labeller(a4):
+    from ro_tts_frontend.s2_labels import StressLabelStore
+    from ro_tts_frontend.stress_labels import LABELLER_ID
+
+    raw = torch.load(a4["export"], weights_only=True)
+    meta = raw["frontend"]["stress_labeller"]
+    assert meta == StressLabelStore.load(a4["sidecar"], a4["sha"]).export_state()
+    assert meta["id"] == LABELLER_ID and meta["sha256"] == a4["sha"]
+    assert raw["config"]["data"]["stress_labels"] == {"sidecar": str(a4["sidecar"]), "sha256": a4["sha"]}
+    assert "stress_labels_source" not in raw["config"]["data"]
+
+
+@needs_manifest
+def test_a4_export_refuses_a_missing_or_mismatched_labeller(a4, exports, tmp_path):
+    from ro_tts_frontend.testing import WordTagger, first_vowel_rolex
+
+    path = a4["export"]
+    with pytest.raises(ValueError, match="StressLabeller"):
+        MatchaBackend().load(path, device="cpu", dtype="float32")
+    other = first_vowel_rolex(["Altă casă."], tmp_path / "other.txt")
+    with pytest.raises(ValueError, match="rolex_sha256"):
+        MatchaBackend(stress_labeller=_labeller(other)).load(path, device="cpu", dtype="float32")
+
+    class NewerTagger(WordTagger):
+        version = "2"
+
+    with pytest.raises(ValueError, match="tagger_version"):
+        MatchaBackend(stress_labeller=_labeller(a4["lex"], NewerTagger())).load(path, device="cpu", dtype="float32")
+    with pytest.raises(ValueError, match="not trained on A4"):  # espeak-ng stress: no labeller wanted
+        MatchaBackend(stress_labeller=_labeller(a4["lex"])).load(exports["factorised"], device="cpu", dtype="float32")
+    fe = torch.load(path, weights_only=True)["frontend"]
+    dropped = _patched(path, tmp_path / "d.pt", frontend={k: v for k, v in fe.items() if k != "stress_labeller"})
+    with pytest.raises(ValueError, match="disagree"):
+        MatchaBackend(stress_labeller=_labeller(a4["lex"])).load(dropped, device="cpu", dtype="float32")
+    resha = _patched(path, tmp_path / "r.pt", frontend=fe | {"stress_labeller": fe["stress_labeller"] | {"sha256": "1" * 64}})
+    with pytest.raises(ValueError, match="the config's sidecar"):
+        MatchaBackend(stress_labeller=_labeller(a4["lex"])).load(resha, device="cpu", dtype="float32")
+
+
+@needs_manifest
+def test_a4_text_path_matches_the_training_dataset(a4, exports):
+    from matcha.data.text_mel_datamodule import TextMelDataset
+    from ro_tts_frontend.s2_labels import StressLabelStore
+
+    b = MatchaBackend(stress_labeller=_labeller(a4["lex"]))
+    b.load(a4["export"], device="cpu", dtype="float32")
+    legacy = MatchaBackend()
+    legacy.load(exports["factorised"], device="cpu", dtype="float32")
+    d = b.cfg.data
+    store = StressLabelStore.load(a4["sidecar"], a4["sha"])
+    man = a4["manifest"]  # the 4 training rows (the sidecar labels those only)
+    ds = TextMelDataset(man, 1, d.cleaners, d.add_blank, stress_mode="factorised", stress_labels=store)
+    espeak = TextMelDataset(man, 1, d.cleaners, d.add_blank, stress_mode="factorised")
+    moved = 0
+    for row in a4["rows"]:
+        point, ref = ds.get_datapoint(row), espeak.get_datapoint(row)
+        tokens, stress = b.encode(row["text"])
+        assert tokens == point["x"].tolist() == ref["x"].tolist() and stress == point["stress"].tolist(), row["id"]
+        assert legacy.encode(row["text"]) == (ref["x"].tolist(), ref["stress"].tolist())
+        moved += stress != ref["stress"].tolist()
+    assert moved, "the first-vowel labels moved no stress id: the test can't tell labels from espeak-ng"
+
+
+@needs_manifest
+def test_a4_oracle_override_and_conformance(a4):
+    b = MatchaBackend(stress_labeller=_labeller(a4["lex"]))
+    b.load(a4["export"], device="cpu", dtype="float32")
+    tokens, stress = b.encode(JOACA)
+    first = b.encode(JOACA, (StressTarget("joacă", JOA_CA, 1),))  # the label's syllable (first vowel)
+    second = b.encode(JOACA, (StressTarget("joacă", JOA_CA, 2),))
+    assert first == (tokens, stress)
+    assert second[0] == tokens and second[1] != stress  # the oracle wins on its target word
+    summary = check_backend(lambda: MatchaBackend(stress_labeller=_labeller(a4["lex"])), a4["export"], check_stress=True)
+    assert summary["items"] == 3
+

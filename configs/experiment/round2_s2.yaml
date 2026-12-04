@@ -1,6 +1,7 @@
 # @package _global_
 # Round 2, arm S2: factorised stress embedding. Same tokens and alignment as round1; only the per-phoneme stress id (0/1/2) is added to the phoneme embedding.
-#   python -m matcha.train_engine experiment=round2_s2 seed=<s>
+#   python -m matcha.train_engine experiment=round2_s2 seed=<s> data.stress_labels={sidecar:'<path>',sha256:'<hex>'}
+# The stress ids come from the A4 labeller sidecar (research/26 A4, ADR 0021 item 5), which every run must name.
 defaults:
   - override /data: swara_round1.yaml
 

@@ -39,7 +39,8 @@ def cfg(*overrides):
 
 @pytest.mark.parametrize("arm", ["round1", "round1_marks", "round1_spk", "round2_s2"])
 def test_round_arms_follow_the_contract(arm):
-    d = cfg(f"experiment={arm}").data
+    s2_labels = ["data.stress_labels={sidecar:'/store/stress/labels.jsonl',sha256:'" + "0" * 64 + "'}"] if arm == "round2_s2" else []  # A4 (research/26)
+    d = cfg(f"experiment={arm}", *s2_labels).data
     assert (d.sample_rate, d.n_feats, d.n_fft, d.hop_length, d.win_length, d.f_min, d.f_max) == (
         CONTRACT_V1.sample_rate,
         CONTRACT_V1.n_mels,

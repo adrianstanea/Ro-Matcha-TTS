@@ -8,6 +8,9 @@ and in the final weights, optimizer and GradScaler state.
 
 Device and compile come from the environment, so the same file is the GPU gate:
 ``MATCHA_TEST_DEVICE=cuda`` (fp16 AMP + GradScaler, deterministic) and ``MATCHA_TEST_COMPILE=1``.
+
+The S2 arm trains on A4 labels (research/26 A4): a synthetic sidecar (``ro_tts_frontend.testing``) labels the 10
+utterances, and every round2_s2 run names it.
 """
 
 import json
@@ -36,7 +39,19 @@ def manifest(tmp_path_factory):
     d = tmp_path_factory.mktemp("manifests")
     rows = VAL.read_text(encoding="utf-8").splitlines()[:10]
     (d / "train.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    from ro_tts_frontend.testing import first_vowel_rolex, write_test_sidecar
+
+    parsed = [json.loads(r) for r in rows]
+    write_test_sidecar(parsed, d / "stress_labels.jsonl", first_vowel_rolex([r["text"] for r in parsed], d / "rolex"))
     return d / "train.jsonl"
+
+
+def _labels(manifest):
+    """The S2 sidecar override (research/26 A4) for the manifest's synthetic sidecar."""
+    import hashlib
+
+    path = manifest.parent / "stress_labels.jsonl"
+    return f"data.stress_labels={{sidecar:'{path}',sha256:'{hashlib.sha256(path.read_bytes()).hexdigest()}'}}"
 
 
 def _run(manifest, root, *extra, check=True, env=None, experiment="round2_s2", steps=STEPS, val_every=5):
@@ -47,7 +62,8 @@ def _run(manifest, root, *extra, check=True, env=None, experiment="round2_s2", s
         "data.batch_size=2", "data.num_workers=2", "model.decoder.num_mid_blocks=1",
         f"engine.max_steps={steps}", "engine.save_every=4", "engine.log_every=1",
         f"engine.validation_every={val_every}",
-        f"run_root={root}", "run_label=run", f"compile={str(COMPILE).lower()}", *hw, *extra,
+        f"run_root={root}", "run_label=run", f"compile={str(COMPILE).lower()}", *hw,
+        *([_labels(manifest)] if experiment == "round2_s2" else []), *extra,
     ]  # fmt: skip
     full_env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
     full_env.pop("MLFLOW_TRACKING_URI", None)

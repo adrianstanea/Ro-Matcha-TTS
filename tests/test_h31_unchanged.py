@@ -68,13 +68,19 @@ def fingerprint(named) -> str:
     return _sha(b for name, value in named for b in _tensor_bytes(name, value))
 
 
+# A4 (research/26, contract/s2-labels): round2_s2 must name its stress-label sidecar. It adds one key to the
+# resolved config, data.stress_labels, which config_sha leaves out; the expected values are unchanged.
+S2_LABELS = {"round2_s2": ["data.stress_labels={sidecar:'/store/stress/labels.jsonl',sha256:'" + "0" * 64 + "'}"]}
+
+
 def cfg(arm: str, *extra: str):
     from hydra import compose, initialize_config_dir
 
     from matcha.train_engine import load_config
 
+    overrides = [f"experiment={arm}", f"seed={SEED}", *S2_LABELS.get(arm, []), *extra]
     with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base="1.3"):
-        return load_config(compose("train_engine.yaml", overrides=[f"experiment={arm}", f"seed={SEED}", *extra]))
+        return load_config(compose("train_engine.yaml", overrides=overrides))
 
 
 def speakers_for(arm: str):
@@ -97,7 +103,9 @@ def build(arm: str, *extra: str):
 
 
 def config_sha(c) -> str:
-    return hashlib.sha256(json.dumps(c.model_dump(mode="json", by_alias=True), sort_keys=True).encode()).hexdigest()
+    dump = c.model_dump(mode="json", by_alias=True)
+    dump["data"].pop("stress_labels", None)  # A4's one addition (round2_s2 only; absent elsewhere)
+    return hashlib.sha256(json.dumps(dump, sort_keys=True).encode()).hexdigest()
 
 
 def observe(arm: str, *extra: str) -> dict:

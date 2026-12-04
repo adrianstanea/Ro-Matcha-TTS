@@ -65,10 +65,16 @@ class MatchaAdapter(TrainAdapter):
         val_dataset=None,
         collate_fn=None,
         speakers: SpeakerMap | None = None,
+        stress_labels=None,
     ):
+        """``stress_labels``: the loaded A4 sidecar (``ro_tts_frontend.s2_labels.StressLabelStore``) of an S2 run
+        (training, for the export metadata); the backend builds the model without."""
         if (speakers is None) != (cfg.model.n_spks == 1):
             raise ValueError(f"n_spks={cfg.model.n_spks} needs {'no ' if cfg.model.n_spks == 1 else 'a '}speaker map")
-        self.cfg, self.speakers = cfg, speakers
+        want = cfg.data.stress_labels
+        if stress_labels is not None and (want is None or stress_labels.sha256 != want.sha256):
+            raise ValueError("the stress-label sidecar is not the one data.stress_labels names")
+        self.cfg, self.speakers, self.stress_labels = cfg, speakers, stress_labels
         self.val_loader = None
         if val_dataset is not None:
             # as TextMelDataModule.val_dataloader, but in-process: a few batches don't pay for worker startup
@@ -133,14 +139,21 @@ class MatchaAdapter(TrainAdapter):
     def export_state(self) -> dict:
         """Top-level keys of every export (M0-M1 brief, "Export metadata" and "Mel contract"): the speaker map
         with ``speaker_ids`` and ``n_spks`` (``n_spks: 1`` and no speaker keys without speaker ids), the
-        frontend, the mel contract's sha256 and the mel normalisation (this run's data statistics)."""
+        frontend, the mel contract's sha256 and the mel normalisation (this run's data statistics). An S2 run on A4
+        labels (research/26 A4) adds ``frontend.stress_labeller`` = ``{id, sha256, header}``: the sidecar header's
+        labeller id, the sidecar's sha256 and its full header, which an inference-time labeller must reproduce."""
         from ro_tts_frontend import FRONTEND_VERSION  # pylint: disable=import-outside-toplevel
 
         data = self.cfg.data
         stats = data.data_statistics
         speakers = self.speakers.export_state() if self.speakers else {"n_spks": 1}
+        frontend = {"name": FRONTEND_NAME, "version": FRONTEND_VERSION, "stress_mode": data.stress_mode}
+        if data.stress_labels is not None:
+            if self.stress_labels is None:
+                raise RuntimeError("an S2 export needs the loaded stress-label sidecar (MatchaAdapter(stress_labels=))")
+            frontend["stress_labeller"] = self.stress_labels.export_state()
         return speakers | {
-            "frontend": {"name": FRONTEND_NAME, "version": FRONTEND_VERSION, "stress_mode": data.stress_mode},
+            "frontend": frontend,
             "mel_contract_sha256": CONTRACT_V1.sha256,
             "mel_normalisation": MelNormalisation(kind="mean_std", mean=stats.mel_mean, std=stats.mel_std).model_dump(
                 mode="json"

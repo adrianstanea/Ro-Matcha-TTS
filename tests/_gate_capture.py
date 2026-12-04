@@ -128,6 +128,10 @@ def run_engine(out: str, init_state: str, overrides: list[str]) -> None:
             rec.losses({"loss": loss, **logs}, batch["filepaths"])
             return loss, logs
 
+    if "experiment=round2_s2" in overrides:
+        # The Lightning reference takes espeak-ng's stress marks; S2 now trains on A4 labels (research/26 A4), so the
+        # gate compares through the tests-only espeak_legacy hatch, which needs an untracked run.
+        overrides = [*overrides, "+data.stress_labels_source=espeak_legacy", "engine.experiment=null"]
     configs = Path(__file__).resolve().parents[1] / "configs"
     with initialize_config_dir(config_dir=str(configs), version_base="1.3"):
         cfg = load_config(compose("train_engine.yaml", overrides=overrides))
