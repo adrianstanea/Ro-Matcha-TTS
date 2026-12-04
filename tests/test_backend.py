@@ -97,6 +97,15 @@ VARIANTS = {
 }
 
 
+LEGACY_VARIANTS = frozenset({"factorised"})  # trained through the hatch: the backend loads them only when allowed
+
+
+def backend(variant: str, **kwargs) -> MatchaBackend:
+    """A backend for ``exports[variant]``: ``allow_legacy_stress`` exactly for the hatch-trained export (S2 review
+    I3)."""
+    return MatchaBackend(allow_legacy_stress=variant in LEGACY_VARIANTS, **kwargs)
+
+
 def cfg(*overrides):
     from hydra import compose, initialize_config_dir
 
@@ -197,7 +206,7 @@ def exports(tmp_path_factory):
 @needs_manifest
 @pytest.mark.parametrize("variant", list(VARIANTS))
 def test_check_backend(exports, variant):
-    summary = check_backend(MatchaBackend, exports[variant], check_stress=True)
+    summary = check_backend(lambda: backend(variant), exports[variant], check_stress=True)
     assert summary["items"] == 3 and all(n > 0 for n in summary["frames"].values())
     assert (summary["speaker"] is None) == (variant != "round1_spk")
 
@@ -205,7 +214,7 @@ def test_check_backend(exports, variant):
 @needs_manifest
 @pytest.mark.parametrize("variant", ["factorised", "round1_spk"])
 def test_backend_noise_and_normalisation(exports, variant):
-    b = MatchaBackend()
+    b = backend(variant)
     b.load(exports[variant], device="cpu", dtype="float32")
     code = sorted(b.export.speaker_ids)[1] if b.export.n_spks > 1 else None
     row = b.export.speaker_row(code)
@@ -230,7 +239,7 @@ def test_backend_noise_and_normalisation(exports, variant):
 def test_text_path_matches_the_training_dataset(exports, variant):
     from matcha.data.text_mel_datamodule import TextMelDataset
 
-    b = MatchaBackend()
+    b = backend(variant)
     b.load(exports[variant], device="cpu", dtype="float32")
     d = b.cfg.data
     rows = _val_rows()[:4]
@@ -243,6 +252,21 @@ def test_text_path_matches_the_training_dataset(exports, variant):
         assert any(any(b.encode(r["text"])[1]) for r in rows), "factorised stress ids are all zero"
     else:
         assert not any(any(b.encode(r["text"])[1]) for r in rows)
+
+
+@needs_manifest
+def test_hatch_trained_export_is_refused_unless_allowed(exports):
+    """S2 review I3: an export trained through the espeak_legacy hatch (data.stress_labels_source) is never scored
+    by an evaluation: load refuses it unless the backend is built with allow_legacy_stress=True."""
+    cfg_ = torch.load(exports["factorised"], weights_only=True)["config"]
+    assert cfg_["data"]["stress_labels_source"] == "espeak_legacy"
+    with pytest.raises(ValueError, match=r"stress_labels_source=espeak_legacy hatch.*allow_legacy_stress=True"):
+        MatchaBackend().load(exports["factorised"], device="cpu", dtype="float32")
+    allowed = MatchaBackend(allow_legacy_stress=True)
+    allowed.load(exports["factorised"], device="cpu", dtype="float32")
+    assert allowed.export.stress_mode == "factorised"
+    for variant in ("round1", "round1_marks", "round1_spk"):  # no hatch: loaded without the flag
+        MatchaBackend().load(exports[variant], device="cpu", dtype="float32")
 
 
 def _patched(src: Path, dst: Path, **changes) -> Path:
@@ -304,7 +328,7 @@ JOA_CA = ("joa", "că")
 @needs_manifest
 @pytest.mark.parametrize("variant", ["round1", "round1_spk"])
 def test_none_export_refuses_any_stress_override(exports, variant):
-    b = MatchaBackend()
+    b = backend(variant)
     b.load(exports[variant], device="cpu", dtype="float32")
     code = sorted(b.export.speaker_ids)[0] if b.export.n_spks > 1 else None
     row = b.export.speaker_row(code)
@@ -318,7 +342,7 @@ def test_none_export_refuses_any_stress_override(exports, variant):
 @needs_manifest
 @pytest.mark.parametrize("variant", ["round1_marks", "factorised"])
 def test_stress_override_path(exports, variant):
-    b = MatchaBackend()
+    b = backend(variant)
     b.load(exports[variant], device="cpu", dtype="float32")
     plain = SynthItem("s", JOACA)
     same = SynthItem("s", JOACA, stress_override=(StressTarget("joacă", JOA_CA, 1),))  # espeak-ng's own stress
@@ -532,7 +556,9 @@ def test_a4_export_refuses_a_missing_or_mismatched_labeller(a4, exports, tmp_pat
     with pytest.raises(ValueError, match="tagger_version"):
         MatchaBackend(stress_labeller=_labeller(a4["lex"], NewerTagger())).load(path, device="cpu", dtype="float32")
     with pytest.raises(ValueError, match="not trained on A4"):  # espeak-ng stress: no labeller wanted
-        MatchaBackend(stress_labeller=_labeller(a4["lex"])).load(exports["factorised"], device="cpu", dtype="float32")
+        backend("factorised", stress_labeller=_labeller(a4["lex"])).load(
+            exports["factorised"], device="cpu", dtype="float32"
+        )
     fe = torch.load(path, weights_only=True)["frontend"]
     dropped = _patched(path, tmp_path / "d.pt", frontend={k: v for k, v in fe.items() if k != "stress_labeller"})
     with pytest.raises(ValueError, match="disagree"):
@@ -549,7 +575,7 @@ def test_a4_text_path_matches_the_training_dataset(a4, exports):
 
     b = MatchaBackend(stress_labeller=_labeller(a4["lex"]))
     b.load(a4["export"], device="cpu", dtype="float32")
-    legacy = MatchaBackend()
+    legacy = backend("factorised")
     legacy.load(exports["factorised"], device="cpu", dtype="float32")
     d = b.cfg.data
     store = StressLabelStore.load(a4["sidecar"], a4["sha"])

@@ -15,7 +15,10 @@
   (the pattern of the word-feature source below), and ``load`` refuses such an export without one, or with one
   whose header differs from the export's (labeller id, RoLEX sha256, tagger, espeak-ng version, ro_canon,
   frontend). An export without ``stress_labeller`` (the tests' ``espeak_legacy`` hatch) keeps espeak-ng's marks
-  split off by ``split_stress`` and refuses a labeller. Interface gap: ``ro_tts_infer``'s ``Export`` doesn't carry
+  split off by ``split_stress`` and refuses a labeller. Such a hatch export (its config sets
+  ``data.stress_labels_source``) is refused unless the backend is built with
+  ``MatchaBackend(allow_legacy_stress=True)``, for tests and gates only: no evaluation may score a model trained on
+  espeak-ng's stress as an S2 model. Interface gap: ``ro_tts_infer``'s ``Export`` doesn't carry
   ``frontend.stress_labeller``, so ``load`` reads it from the export file itself (memory-mapped);
 - H2.1 oracle stress (``SynthItem.stress_override``): the phonemes go through
   ``ro_tts_frontend.oracle.stress_override_phonemes`` before ``encode``, which moves the target words' primary
@@ -58,7 +61,7 @@ from matcha.data.word_features import WordFeatureStore, check_item, stack_word_f
 from matcha.engine_config import MatchaRunConfig
 from ro_tts_frontend import FRONTEND_VERSION, RomanianPhonemizer, encode, normalize
 from ro_tts_frontend.oracle import StressOverrideRefused, stress_override_phonemes
-from ro_tts_frontend.s2_labels import StressLabeller, encode_labelled
+from ro_tts_frontend.s2_labels import A4_RULE, StressLabeller, encode_labelled
 from ro_tts_infer.backend import ItemRefused, item_seed
 from ro_tts_infer.contracts import SamplingSpec, StressTarget, SynthItem, SynthOutput
 from ro_tts_infer.export import Export, read_export
@@ -132,6 +135,18 @@ def check_stress_labeller(cfg: MatchaRunConfig, meta: dict | None, labeller: Str
     return True
 
 
+def check_legacy_stress(cfg: MatchaRunConfig, allow: bool) -> None:
+    """Refuse an export trained through the ``espeak_legacy`` hatch (``data.stress_labels_source`` set: factorised
+    stress from espeak-ng's own marks, not the A4 labels) unless ``allow`` (tests and gates only)."""
+    source = cfg.data.stress_labels_source
+    if source is not None and not allow:
+        raise ValueError(
+            f"this export was trained through the tests-only data.stress_labels_source={source} hatch (espeak-ng's "
+            "stress, not the A4 labels): refused for evaluation; pass MatchaBackend(allow_legacy_stress=True) in "
+            f"tests and gates only. {A4_RULE}"
+        )
+
+
 def _code_row(export: Export, item: SynthItem) -> int:
     try:
         return export.speaker_row(item.speaker)
@@ -145,12 +160,19 @@ class MatchaBackend:
     native_sr = 22050
 
     def __init__(
-        self, word_features: WordFeatureStore | None = None, stress_labeller: StressLabeller | None = None
+        self,
+        word_features: WordFeatureStore | None = None,
+        stress_labeller: StressLabeller | None = None,
+        *,
+        allow_legacy_stress: bool = False,
     ) -> None:
         """``word_features``: the per-item feature source an H3.1 export needs; ``stress_labeller``: the A4 labeller
-        an export trained on A4 stress labels needs (see the module docstring)."""
+        an export trained on A4 stress labels needs (see the module docstring); ``allow_legacy_stress``: tests and
+        gates only, accept an export trained through the ``espeak_legacy`` hatch (``data.stress_labels_source``),
+        which ``load`` refuses otherwise."""
         self.word_features = word_features
         self.stress_labeller = stress_labeller
+        self.allow_legacy_stress = allow_legacy_stress
         self._labelled = False
         self.export: Export | None = None
         self.cfg: MatchaRunConfig | None = None
@@ -178,6 +200,7 @@ class MatchaBackend:
         cfg = MatchaRunConfig.model_validate(exp.config)  # extra="forbid": a config this fork doesn't know is refused
         if cfg.data.stress_mode != exp.stress_mode:
             raise ValueError(f"config stress_mode {cfg.data.stress_mode!r} != export {exp.stress_mode!r}")
+        check_legacy_stress(cfg, self.allow_legacy_stress)
         labelled = check_stress_labeller(cfg, export_stress_labeller(Path(export)), self.stress_labeller)
         dim = cfg.model.word_features.dim
         if dim > 0 and self.word_features is None:
