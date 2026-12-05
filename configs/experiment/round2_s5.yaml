@@ -1,11 +1,12 @@
 # @package _global_
 # Round 2 S5 (research/35 §2, docs/collab/contract/S5-G1-brief.md): R1-spk (experiment=round1_spk, unchanged) plus
 # per-phone stress ids into the duration predictor ONLY. The tokens are R1-spk's (stress_mode factorised yields the
-# same token stream as none); the stress ids come from the A4 labeller sidecar, exactly S2's data path, which every
-# run must name:
+# same token stream as none); the stress ids come from the A4′ labeller sidecar (research/26 A4 and A15), exactly
+# S2's data path, which every run must name:
 #   python -m matcha.train_engine experiment=round2_s5 seed=<s> data.stress_labels={sidecar:'<path>',sha256:'<hex>'}
-# n_stress 0: the encoder gets no stress. dp_stress: nn.Embedding(3, 64), concatenated to the detached DP input
-# through 64 zero-initialised extra input channels of the DP's first layer, so step 0 equals R1-spk's.
+# n_stress 0: the encoder gets no stress. dp_stress: nn.Embedding(4, 64) over S2's 4 ids (0 unstressed, 1 primary,
+# 2 secondary, 3 unknown; research/26 A15 b), concatenated to the detached DP input through 64 zero-initialised extra
+# input channels of the DP's first layer, so step 0 equals R1-spk's.
 defaults:
   - round1_spk
   - _self_
@@ -19,5 +20,5 @@ data:
 model:
   n_stress: 0
   dp_stress:
-    n: 3
+    n: 4
     dim: 64

@@ -11,7 +11,7 @@ valid_filelist_path: /store/manifests/swara1-round1-f30751f/val.jsonl
 batch_size: 16
 num_workers: 8
 stress_mode: none # none (Round 1) | factorised (Round 2, S2) | marks (arXiv:2603.24116 setup)
-# A4 (research/26, ADR 0021 item 5): the S2 and S5 arms (round2_s2, round2_s5: stress_mode factorised) require the
+# A4 and A15 (research/26, ADR 0021 item 5): the S2 and S5 arms (round2_s2, round2_s5: stress_mode factorised) require the
 # labeller sidecar,
 #   data.stress_labels={sidecar:'<path>',sha256:'<hex>'}
 # and every other arm refuses one. Unset, the key is left out of the resolved config and the run identity.

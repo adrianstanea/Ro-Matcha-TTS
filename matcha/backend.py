@@ -22,7 +22,7 @@
   espeak-ng's stress as an S2 model. Interface gap: ``ro_tts_infer``'s ``Export`` doesn't carry
   ``frontend.stress_labeller``, so ``load`` reads it from the export file itself (memory-mapped);
 - S5 stress (an export whose config sets ``model.dp_stress``, research/35 §2): the stress ids come from exactly the
-  S2 sources (the A4 labeller, the oracle on override targets, or the hatch's espeak-ng marks with
+  S2 sources (the A4′ labeller, the oracle on override targets, or the hatch's espeak-ng marks with
   ``allow_legacy_stress``) and go to the duration predictor only: ``MatchaTTS`` routes them there and gives the
   encoder none. An S5 item without one stress id per token is refused (ValueError), and the model itself refuses an
   S5 forward without ids. Every other export's call is unchanged;
@@ -122,8 +122,8 @@ def export_stress_labeller(path: Path) -> dict | None:
 
 def check_stress_labeller(cfg: MatchaRunConfig, meta: dict | None, labeller: StressLabeller | None) -> bool:
     """Whether the export is A4′-labelled; refuses an export whose config and ``frontend.stress_labeller``
-    disagree, a labelled export without a matching labeller (or one whose stress ids don't fit ``model.n_stress``),
-    and a labeller for an export that has none."""
+    disagree, a labelled export without a matching labeller (or one whose stress ids don't fit
+    ``model.n_stress_ids``: S2's ``n_stress``, S5's ``dp_stress.n``), and a labeller for an export that has none."""
     want = cfg.data.stress_labels
     if (want is None) != (meta is None):
         raise ValueError("the export's frontend.stress_labeller and its config's data.stress_labels disagree")
@@ -141,7 +141,7 @@ def check_stress_labeller(cfg: MatchaRunConfig, meta: dict | None, labeller: Str
             "has no labeller source)"
         )
     labeller.check_export(meta)
-    labeller.check_n_stress(cfg.model.n_stress)
+    labeller.check_n_stress(cfg.model.n_stress_ids)  # S5: dp_stress.n (its n_stress is 0)
     return True
 
 

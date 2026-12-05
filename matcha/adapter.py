@@ -18,7 +18,7 @@ checkpoint and in every export.
 
 S5 (``model.dp_stress``, research/35 §2): the model gets ``dp_stress = {n, dim, seed: dp_stress_seed(seed)}``; its
 stress embedding is drawn from that derived seed without touching the global RNG, so every other weight is
-R1-spk's. The data path, the export metadata and the adaptation checks are S2's (the A4 sidecar).
+R1-spk's. The data path, the export metadata and the adaptation checks are S2's (the A4′ sidecar, 4 ids).
 
 Validation is losses only (no synthesis). The engine owns the rest of the M0-M1 contract (Part C of
 docs/collab/contract/M0-M1-engine-brief.md in the dissertation repo):
@@ -82,15 +82,15 @@ class MatchaAdapter(TrainAdapter):
         stress_labels=None,
     ):
         """``stress_labels``: the loaded A4′ sidecar (``ro_tts_frontend.s2_labels.StressLabelStore``) of an S2 run
-        (training, for the export metadata), refused unless its stress ids fit ``model.n_stress`` (4: one row per
-        id, unknown included); the backend builds the model without."""
+        (training, for the export metadata), refused unless its stress ids fit ``model.n_stress_ids`` (4: one row per
+        id, unknown included; S2's ``n_stress``, S5's ``dp_stress.n``); the backend builds the model without."""
         if (speakers is None) != (cfg.model.n_spks == 1):
             raise ValueError(f"n_spks={cfg.model.n_spks} needs {'no ' if cfg.model.n_spks == 1 else 'a '}speaker map")
         want = cfg.data.stress_labels
         if stress_labels is not None and (want is None or stress_labels.sha256 != want.sha256):
             raise ValueError("the stress-label sidecar is not the one data.stress_labels names")
         if stress_labels is not None:
-            stress_labels.check_n_stress(cfg.model.n_stress)
+            stress_labels.check_n_stress(cfg.model.n_stress_ids)  # S5: the DP embedding's rows (dp_stress.n)
         self.cfg, self.speakers, self.stress_labels = cfg, speakers, stress_labels
         self.val_loader = None
         if val_dataset is not None:
