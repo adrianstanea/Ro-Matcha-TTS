@@ -11,6 +11,9 @@ CRITERIA (fixed before the first run):
   every arm carries ``frontend`` {name, version, stress_mode}, ``mel_contract_sha256 == CONTRACT_V1.sha256``
   and ``mel_normalisation`` = MelNormalisation(kind="mean_std") with the run's data statistics, as plain
   types (``torch.load(weights_only=True)`` round trip), and no key the engine reserves.
+- S2 (contract/exit-codes, research/26 §3.1): round2_s2 is a speaker arm (R1-spk plus stress ids), so its export
+  state is the speaker arm's with ``stress_mode`` factorised, and the n_stress refusal below uses an S2
+  adaptation with a speaker map (a round1_spk base, which has no ``stress_emb``).
 - ``check_init`` refuses, before anything is pinned: a base that records another arm, an adaptation used
   as a base, a base of another speaker map, the wrong speaker-map presence, and weights that don't load
   strictly into the arm's model (n_stress). A matching base passes.
@@ -108,7 +111,7 @@ def test_run_level_overrides_need_no_plus(tmp_path):
 LEGACY_S2 = {"round2_s2": ["+data.stress_labels_source=espeak_legacy", "engine.experiment=null"]}
 
 
-@pytest.mark.parametrize("arm, stress", [("round1", "none"), ("round1_marks", "marks"), ("round2_s2", "factorised")])
+@pytest.mark.parametrize("arm, stress", [("round1", "none"), ("round1_marks", "marks")])
 def test_export_state_default_arms(arm, stress):
     c = cfg(f"experiment={arm}", *LEGACY_S2.get(arm, []))
     state = roundtrip(MatchaAdapter(c).export_state())
@@ -123,15 +126,16 @@ def test_export_state_default_arms(arm, stress):
 
 
 @pytest.mark.parametrize("adapt", [None, "bas"])
-def test_export_state_speaker_arm(adapt):
+@pytest.mark.parametrize("arm, stress", [("round1_spk", "none"), ("round2_s2", "factorised")])
+def test_export_state_speaker_arm(adapt, arm, stress):
     m = smap(adapt)
-    state = roundtrip(MatchaAdapter(cfg("experiment=round1_spk"), speakers=m).export_state())
+    state = roundtrip(MatchaAdapter(cfg(f"experiment={arm}", *LEGACY_S2.get(arm, [])), speakers=m).export_state())
     assert state["speaker_map"] == m.model_dump(mode="json") and state["speaker_map_sha256"] == m.sha256
     assert state["speaker_ids"] == m.index and state["n_spks"] == 16 + (adapt is not None)
     if adapt:
         assert state["speaker_ids"][adapt] == 16
     assert SpeakerMap.from_checkpoint(state) == m
-    assert state["frontend"]["stress_mode"] == "none" and state["mel_contract_sha256"] == CONTRACT_V1.sha256
+    assert state["frontend"]["stress_mode"] == stress and state["mel_contract_sha256"] == CONTRACT_V1.sha256
     assert not EXPORT_KEYS & state.keys()
 
 
@@ -165,7 +169,8 @@ def test_check_init_refusals(plain_base, spk_base, tmp_path):
     with pytest.raises(ValueError, match="has a speaker map"):
         plain.check_init(spk_base)
     with pytest.raises(RuntimeError, match="stress_emb"):  # n_stress: the strict dry-run load
-        MatchaAdapter(cfg("experiment=round2_s2", *adapt, *LEGACY_S2["round2_s2"])).check_init(plain_base)
+        s2 = MatchaAdapter(cfg("experiment=round2_s2", *adapt, *LEGACY_S2["round2_s2"]), speakers=smap("bas"))
+        s2.check_init(spk_base)  # a speaker base without the stress table
     spk = MatchaAdapter(cfg("experiment=round1_spk", *adapt), speakers=smap("bas"))
     with pytest.raises(ValueError, match="has no speaker map"):
         spk.check_init(plain_base)

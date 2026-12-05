@@ -24,8 +24,9 @@ Shard = Annotated[str, Field(pattern=r"\.safetensors$", description="word-featur
 
 # torch.compile targets: the network forwards, as in the verified Lightning option (MAS stays eager).
 COMPILE_TARGETS = ("encoder", "decoder.estimator")
-# Arms that condition on speaker ids (n_spks > 1): R1-spk, ADR 0019 D2, research/collab/orch-a/10.
-SPEAKER_ARMS = frozenset({"round1_spk", "h31_b1"})  # h31_b1 = R1-spk + word features (research/26 A7)
+# Arms that condition on speaker ids (n_spks > 1): R1-spk, ADR 0019 D2, research/collab/orch-a/10; h31_b1 = R1-spk +
+# word features (research/26 A7); round2_s2 = R1-spk + factorised stress ids (research/26 §3.1, H2.1's treatment).
+SPEAKER_ARMS = frozenset({"round1_spk", "h31_b1", "round2_s2"})
 # H3.1 layer specs, pre-registered (research/26 A7(b), research/32 §8): the last four layers of the frozen
 # Romanian BERT (the primary) or layers 5-8 (the selection candidate, validation only).
 LAYER_SPECS = ([9, 10, 11, 12], [5, 6, 7, 8])

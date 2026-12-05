@@ -4,7 +4,8 @@ The Lightning callback and the engine adapter attach the same ``Recorder`` to th
 torch optimizer, so both paths are observed at the same points with the same mechanism:
 
 - ``scale``: the GradScaler scale used for the step (None without AMP);
-- ``losses``: total and per-term losses returned by the training step; ``filepaths``: the batch;
+- ``losses``: total and per-term losses returned by the training step; ``filepaths``: the batch; ``spks``: the
+  batch's speaker ids (speaker arms only);
 - ``backward_grads``: each parameter's ``.grad`` right after backward accumulated it
   (``register_post_accumulate_grad_hook``; scaled by the GradScaler under AMP);
 - ``step_grads``: every ``.grad`` when ``optimizer.step`` runs, i.e. after unscaling and clipping
@@ -53,9 +54,11 @@ class Recorder:
     def begin(self, scale: float | None) -> None:
         self.steps.append({"scale": scale, "backward_grads": {}})
 
-    def losses(self, losses: dict, filepaths: list[str]) -> None:
+    def losses(self, losses: dict, filepaths: list[str], spks: torch.Tensor | None = None) -> None:
         self.steps[-1]["losses"] = {k: v.detach().cpu().clone() for k, v in losses.items()}
         self.steps[-1]["filepaths"] = list(filepaths)
+        if spks is not None:
+            self.steps[-1]["spks"] = spks.detach().cpu().clone()
 
     def _on_grad(self, name: str):
         def hook(p: torch.Tensor) -> None:
@@ -94,7 +97,7 @@ class GateCallback(Callback):
         self.rec.begin(scaler.get_scale() if scaler is not None else None)
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx) -> None:
-        self.rec.losses({"loss": outputs["loss"], **outputs["log"]}, batch["filepaths"])
+        self.rec.losses({"loss": outputs["loss"], **outputs["log"]}, batch["filepaths"], batch.get("spks"))
 
     def on_fit_end(self, trainer, pl_module) -> None:
         self.rec.save(self.out)
@@ -125,7 +128,7 @@ def run_engine(out: str, init_state: str, overrides: list[str]) -> None:
         def training_step(self, model, batch):
             rec.begin(self.scaler.get_scale() if self.scaler is not None else None)
             loss, logs = super().training_step(model, batch)
-            rec.losses({"loss": loss, **logs}, batch["filepaths"])
+            rec.losses({"loss": loss, **logs}, batch["filepaths"], batch.get("spks"))
             return loss, logs
 
     if "experiment=round2_s2" in overrides:

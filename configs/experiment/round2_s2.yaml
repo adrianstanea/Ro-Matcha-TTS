@@ -1,13 +1,17 @@
 # @package _global_
-# Round 2, arm S2: factorised stress embedding. Same tokens and alignment as round1; only the per-phoneme stress id (0/1/2) is added to the phoneme embedding.
+# Round 2, arm S2 (research/26 §3.1, the H2.1 treatment): R1-spk plus factorised stress ids. Everything
+# experiment=round1_spk sets (data.n_spks 16, the frozen SpeakerMap of the training manifest, the speaker embedding,
+# the mean-row adaptation) is inherited; this file adds only the per-phoneme stress id (0/1/2) added to the phoneme
+# embedding (zero-initialised; same tokens and alignment), the arm name and the round2 MLflow experiment.
 #   python -m matcha.train_engine experiment=round2_s2 seed=<s> data.stress_labels={sidecar:'<path>',sha256:'<hex>'}
 # The stress ids come from the A4 labeller sidecar (research/26 A4, ADR 0021 item 5), which every run must name.
 defaults:
-  - override /data: swara_round1.yaml
+  - round1_spk
+  - _self_
 
 arm: round2_s2
 round: round2
-tags: ["swara1", "round2", "s2"]
+tags: ["swara1", "round2", "s2", "spk"]
 run_name: round2-s2
 data:
   stress_mode: factorised

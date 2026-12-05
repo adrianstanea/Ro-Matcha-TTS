@@ -85,7 +85,9 @@ def _run(train, root, *extra, valid=None, n_spks=N_TRAIN_SPK, experiment="round1
     env.pop("MLFLOW_TRACKING_URI", None)
     res = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=3600)
     if check:
-        assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-6000:]
+        # research/30 CR3 (exit-codes pin): a stop_after_step stop exits 4 ("stopped"), a finished run 0
+        stopped = any(o.startswith("engine.stop_after_step=") and o != "engine.stop_after_step=0" for o in extra)
+        assert res.returncode == (4 if stopped else 0), res.stdout[-3000:] + res.stderr[-6000:]
     return res
 
 

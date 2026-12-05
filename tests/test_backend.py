@@ -41,6 +41,11 @@ CRITERIA (fixed before the backend was first run):
   matching labeller, ``encode(text)`` gives exactly the tokens and stress ids the training dataset builds from
   the sidecar for the training rows (tokens equal to espeak-ng's path, stress ids following the labels), an
   oracle override still moves the target word's stress, and ``check_backend(..., check_stress=True)`` passes.
+- S2 is a speaker arm (research/26 §3.1: R1-spk plus stress ids; changed with contract/exit-codes, the A4 export
+  was single-speaker before): the round2_s2 A4 export trains on one row of each of the 16 validation speakers at the
+  arm's own ``n_spks`` (16, no override), so it carries ``n_spks`` 16, the 16 ``speaker_ids``, the speaker map and
+  ``frontend.stress_labeller``, and ``check_backend`` passes on it with a speaker. (The ``factorised`` variant is
+  round1 with S2's stress settings, a single-speaker check of the factorised text path, not the S2 arm.)
 """
 
 import json
@@ -167,17 +172,23 @@ def _val_rows():
     return [json.loads(line) for line in VAL.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def train_rows(variant: str) -> list[dict]:
+    """4 real round1 rows; a speaker variant: one row of each of its speakers (round1_spk N_SPK, s2_a4 16)."""
+    rows = _val_rows()
+    if variant not in ("round1_spk", "s2_a4"):
+        return rows[:4]
+    by_spk = defaultdict(list)
+    for r in rows:
+        by_spk[r["speaker"]].append(r)
+    n = N_SPK if variant == "round1_spk" else 16  # s2_a4: round2_s2's own n_spks (research/26 §3.1)
+    assert len(by_spk) >= n
+    return [by_spk[s][0] for s in sorted(by_spk)[:n]]
+
+
 def make_export(root: Path, variant: str, *extra: str) -> Path:
     """A genuine ro_tts.export/1 file: matcha.train_engine, tiny dims, 2 steps on 4 real round1 rows, CPU fp32.
     ``extra`` replaces the variant's own overrides when given."""
-    rows = _val_rows()
-    if variant == "round1_spk":  # one row from each of N_SPK speakers, so the map has N_SPK ids
-        by_spk = defaultdict(list)
-        for r in rows:
-            by_spk[r["speaker"]].append(r)
-        rows = [by_spk[s][0] for s in sorted(by_spk)[:N_SPK]]
-    else:
-        rows = rows[:4]
+    rows = train_rows(variant)
     train = root / "train.jsonl"
     _write(train, rows)
     overrides = [
@@ -510,7 +521,7 @@ def a4(tmp_path_factory):
     from ro_tts_frontend.testing import first_vowel_rolex, write_test_sidecar
 
     root = tmp_path_factory.mktemp("round2_s2_a4")
-    rows = _val_rows()[:4]
+    rows = train_rows("s2_a4")  # one row of each of the 16 speakers: n_spks 16, the arm's own
     lex = first_vowel_rolex([r["text"] for r in rows] + [JOACA], root / "rolex.txt")
     sidecar = root / "labels.jsonl"
     sha = write_test_sidecar(rows, sidecar, lex)
@@ -537,6 +548,11 @@ def test_a4_export_records_the_labeller(a4):
     assert meta["id"] == LABELLER_ID and meta["sha256"] == a4["sha"]
     assert raw["config"]["data"]["stress_labels"] == {"sidecar": str(a4["sidecar"]), "sha256": a4["sha"]}
     assert "stress_labels_source" not in raw["config"]["data"]
+    # research/26 §3.1: the S2 export is a 16-speaker R1-spk export plus the stress table and the labeller
+    speakers = sorted({r["speaker"] for r in a4["rows"]})
+    assert raw["config"]["arm"] == "round2_s2" and raw["n_spks"] == 16 == raw["config"]["data"]["n_spks"]
+    assert raw["speaker_ids"] == {s: i for i, s in enumerate(speakers)} and raw["speaker_map"]["adapt_speaker"] is None
+    assert raw["model"]["spk_emb.weight"].shape[0] == 16 and raw["model"]["encoder.stress_emb.weight"].shape[0] == 3
 
 
 @needs_manifest
@@ -602,5 +618,5 @@ def test_a4_oracle_override_and_conformance(a4):
     assert first == (tokens, stress)
     assert second[0] == tokens and second[1] != stress  # the oracle wins on its target word
     summary = check_backend(lambda: MatchaBackend(stress_labeller=_labeller(a4["lex"])), a4["export"], check_stress=True)
-    assert summary["items"] == 3
+    assert summary["items"] == 3 and summary["speaker"] is not None  # a speaker-id export (research/26 §3.1)
 

@@ -14,6 +14,12 @@ CRITERIA (fixed before the speaker code was written):
 - Mean-row adaptation, at step 0: the speaker embedding has 17 rows; rows 0-15 and every other tensor
   equal the base checkpoint bit for bit; row 16 equals the mean of base rows 0-15 bit for bit.
 - ``init_from`` refuses a base from the wrong arm in both directions.
+- S2 (research/26 §3.1, added with contract/exit-codes): ``experiment=round2_s2`` is R1-spk plus factorised stress
+  ids, so it composes to n_spks 16 (data, model, encoder params) and differs from round1_spk only in the stress
+  keys (stress_mode factorised, n_stress 3, the A4 sidecar), the arm, round (MLflow experiment round2-matcha), run
+  name and tags, and what derives from them; it refuses n_spks = 1. This replaces the earlier rule "round2_s2
+  refuses n_spks > 1" (S2 was single-speaker, contradicting research/26 §3.1). An S2 adaptation is an R1-spk
+  adaptation: 17 rows, the mean row, every other tensor (the stress table included) the base's.
 """
 
 import sys
@@ -32,6 +38,8 @@ from matcha.adapter import MatchaAdapter  # noqa: E402
 from matcha.train_engine import load_config, speaker_map  # noqa: E402
 
 SPEAKERS = tuple(f"s{i:02d}" for i in range(16))
+# A4 (research/26): round2_s2 must name its stress-label sidecar; the model is built without reading it
+S2_LABELS = "data.stress_labels={sidecar:'/store/stress/labels.jsonl',sha256:'" + "0" * 64 + "'}"
 
 
 def smap(speakers=SPEAKERS, n_spks=16, val=SPEAKERS[:3], adapt=None):
@@ -97,11 +105,58 @@ def test_round1_spk_config():
     assert se == re_ and spk.engine.max_steps == 500_000 and spk.engine.mixed_precision == "fp16"
 
 
+def test_round2_s2_is_round1_spk_plus_stress_ids():  # research/26 §3.1
+    s2, spk = cfg("experiment=round2_s2", "seed=2", S2_LABELS), cfg("experiment=round1_spk", "seed=2")
+    assert s2.arm == "round2_s2" and s2.round == "round2" and not s2.compile
+    assert s2.data.n_spks == s2.model.n_spks == s2.model.encoder.encoder_params.n_spks == 16
+    assert s2.model.spk_emb_dim == 64 and (s2.data.stress_mode, s2.model.n_stress) == ("factorised", 3)
+    a, b = s2.model_dump(mode="json", by_alias=True), spk.model_dump(mode="json", by_alias=True)
+    assert a["data"].pop("stress_labels") == {"sidecar": "/store/stress/labels.jsonl", "sha256": "0" * 64}
+    assert (a["data"].pop("stress_mode"), b["data"].pop("stress_mode")) == ("factorised", "none")
+    assert (a["model"].pop("n_stress"), b["model"].pop("n_stress")) == (3, 0)
+    for key, (va, vb) in {
+        "arm": ("round2_s2", "round1_spk"), "round": ("round2", "round1"), "run_name": ("round2-s2", "round1-spk"),
+        "run_label": ("round2-s2", "round1-spk"),
+        "tags": (["swara1", "round2", "s2", "spk"], ["swara1", "round1", "spk"]),
+    }.items():  # fmt: skip
+        assert (a.pop(key), b.pop(key)) == (va, vb), key
+    ae, be = a.pop("engine"), b.pop("engine")
+    assert (ae.pop("experiment"), be.pop("experiment")) == ("round2-matcha", "round1-matcha")
+    for k in ("run_dir", "run_uid", "run_name"):
+        assert "round2-s2" in ae.pop(k) and "round1-spk" in be.pop(k)
+    assert a == b and ae == be  # nothing else differs: speakers, model, data, optimiser, engine
+
+
+def test_s2_mean_row_adaptation_from_an_s2_base(tmp_path):  # research/26 §3.1: S2 adapts as R1-spk does
+    torch.manual_seed(0)
+    base_adapter = MatchaAdapter(cfg("experiment=round2_s2", S2_LABELS, "model.decoder.num_mid_blocks=1"),
+                                 speakers=smap())  # fmt: skip
+    base = base_adapter.build_model().state_dict()
+    assert base["encoder.stress_emb.weight"].shape[0] == 3 and base["spk_emb.weight"].shape == (16, 64)
+    path = tmp_path / "base.pt"
+    torch.save({"model": base, "adapter": base_adapter.state_dict()}, path)
+    c = cfg("experiment=round2_s2", S2_LABELS, "adapt=bas_10", f"engine.init_from={path}",
+            "model.decoder.num_mid_blocks=1")  # fmt: skip
+    adapter = MatchaAdapter(c, speakers=smap(adapt="bas"))
+    model = adapter.build_model()
+    adapter.init_weights(model, torch.load(path, weights_only=True))
+    state = model.state_dict()
+    assert state.keys() == base.keys()
+    rows = state["spk_emb.weight"]
+    assert rows.shape == (17, 64) and torch.equal(rows[:16], base["spk_emb.weight"])
+    assert torch.equal(rows[16], base["spk_emb.weight"].mean(0))
+    assert all(torch.equal(state[k], base[k]) for k in base if k != "spk_emb.weight")  # stress table included
+    plain = tmp_path / "plain.pt"
+    torch.save({"model": {k: v for k, v in base.items() if k != "spk_emb.weight"}}, plain)
+    with pytest.raises(ValueError, match="no speaker map"):  # a single-speaker base is not an S2 base
+        speaker_map(cfg("experiment=round2_s2", S2_LABELS, "adapt=bas_10", f"engine.init_from={plain}"))
+
+
 @pytest.mark.parametrize(
     "overrides, message",
     [
         (["experiment=round1", "data.n_spks=16"], "n_spks"),
-        (["experiment=round2_s2", "data.n_spks=16"], "n_spks"),
+        (["experiment=round2_s2", "data.n_spks=1", S2_LABELS], "n_spks"),
         (["experiment=round1_spk", "data.n_spks=1"], "n_spks"),
         (["experiment=round1_spk", "model.n_spks=15"], "n_spks"),
         (["experiment=round1_spk", "model.encoder.encoder_params.n_spks=15"], "n_spks"),

@@ -43,6 +43,7 @@ from matcha.adapter import MatchaAdapter  # noqa: E402
 from matcha.engine_config import ESPEAK_LEGACY  # noqa: E402
 from matcha.train_engine import build_datamodule, load_config  # noqa: E402
 
+from ro_tts_data.speakers import SpeakerMap  # noqa: E402
 from ro_tts_frontend import encode  # noqa: E402
 from ro_tts_frontend.s2_labels import StressLabelsError, StressLabelStore  # noqa: E402
 from ro_tts_frontend.stress_labels import LABELLER_ID, label_stress, project_stress  # noqa: E402
@@ -52,6 +53,14 @@ SHA = "ab" * 32
 LABELS = f"data.stress_labels={{sidecar:'/store/stress/labels.jsonl',sha256:'{SHA}'}}"
 HATCH = f"+data.stress_labels_source={ESPEAK_LEGACY}"
 UNTRACKED = "engine.experiment=null"
+# S2 is a speaker arm (research/26 §3.1: R1-spk plus stress ids; contract/exit-codes), n_spks 16: its datamodule maps
+# each row's speaker through a 16-speaker map holding the rows' speaker (DATA_MAP), its adapters take an S2 base's map
+# (BASE_MAP) or its adaptation to bas (ADAPT_MAP), and every S2 base carries BASE_MAP, so the labeller checks are
+# reached after the speaker-map checks.
+_SPEAKERS = tuple(f"s{i:02d}" for i in range(16))
+DATA_MAP = SpeakerMap.build((*_SPEAKERS[:15], "bas"), n_spks=16)
+BASE_MAP = SpeakerMap.build(_SPEAKERS, n_spks=16)
+ADAPT_MAP = SpeakerMap.build(_SPEAKERS, n_spks=16, adapt_speaker="bas")
 ROWS = [
     {"id": "u1", "speaker": "bas", "text": "Tata fabrică mobilă.", "phonemes": "tˈata fabrˈikə mobˈilə."},
     {"id": "u2", "speaker": "bas", "text": "Copiii văd case.", "phonemes": "kopˈiji vˈəd kˈase."},
@@ -181,9 +190,9 @@ def _cfg(s2_data, *extra):
 def test_datasets_tokens_are_espeaks_and_stress_follows_the_labels(s2_data):
     torch.manual_seed(0)
     rng = torch.get_rng_state()
-    dm = build_datamodule(_cfg(s2_data, s2_data["labels"]), None)
+    dm = build_datamodule(_cfg(s2_data, s2_data["labels"]), DATA_MAP)
     assert torch.equal(rng, torch.get_rng_state())
-    ref = build_datamodule(_cfg(s2_data, HATCH, UNTRACKED), None)
+    ref = build_datamodule(_cfg(s2_data, HATCH, UNTRACKED), DATA_MAP)
     assert dm.trainset.stress_labels is dm.validset.stress_labels  # read once
     assert dm.trainset.stress_labels.sha256 == s2_data["sha"] and ref.trainset.stress_labels is None
     by_id = {r["id"]: r for r in s2_data["rows"]}
@@ -205,7 +214,7 @@ def test_datasets_tokens_are_espeaks_and_stress_follows_the_labels(s2_data):
 def test_datamodule_refuses_another_sidecar_hash(s2_data):
     cfg = _cfg(s2_data, f"data.stress_labels={{sidecar:'{s2_data['sidecar']}',sha256:'{'0' * 64}'}}")
     with pytest.raises(StressLabelsError, match="sha256"):
-        build_datamodule(cfg, None)
+        build_datamodule(cfg, DATA_MAP)
 
 
 def test_missing_utterance_raises(s2_data, tmp_path):
@@ -213,7 +222,7 @@ def test_missing_utterance_raises(s2_data, tmp_path):
     sha = write_test_sidecar(s2_data["rows"][:2], partial, s2_data["lex"])
     cfg = _cfg(s2_data, f"data.stress_labels={{sidecar:'{partial}',sha256:'{sha}'}}")
     with pytest.raises(StressLabelsError, match=r"1 manifest utterance\(s\) are not in .*\['u3'\]"):
-        build_datamodule(cfg, None)
+        build_datamodule(cfg, DATA_MAP)
 
 
 def test_dataset_refuses_labels_on_a_mode_without_stress_ids(s2_data):
@@ -229,8 +238,8 @@ def test_dataset_refuses_labels_on_a_mode_without_stress_ids(s2_data):
 
 def test_export_state_records_the_labeller(s2_data):
     cfg = _cfg(s2_data, s2_data["labels"])
-    store = build_datamodule(cfg, None).trainset.stress_labels
-    fe = MatchaAdapter(cfg, stress_labels=store).export_state()["frontend"]
+    store = build_datamodule(cfg, DATA_MAP).trainset.stress_labels
+    fe = MatchaAdapter(cfg, speakers=BASE_MAP, stress_labels=store).export_state()["frontend"]
     assert fe["stress_labeller"] == {
         "id": LABELLER_ID,
         "sha256": s2_data["sha"],
@@ -238,10 +247,11 @@ def test_export_state_records_the_labeller(s2_data):
     }
     assert fe["stress_mode"] == "factorised"
     with pytest.raises(RuntimeError, match="stress-label sidecar"):
-        MatchaAdapter(cfg).export_state()
+        MatchaAdapter(cfg, speakers=BASE_MAP).export_state()
     with pytest.raises(ValueError, match=r"not the one data.stress_labels names"):
-        MatchaAdapter(_cfg(s2_data, HATCH, UNTRACKED), stress_labels=store)
-    assert "stress_labeller" not in MatchaAdapter(_cfg(s2_data, HATCH, UNTRACKED)).export_state()["frontend"]
+        MatchaAdapter(_cfg(s2_data, HATCH, UNTRACKED), speakers=BASE_MAP, stress_labels=store)
+    hatch = MatchaAdapter(_cfg(s2_data, HATCH, UNTRACKED), speakers=BASE_MAP).export_state()
+    assert "stress_labeller" not in hatch["frontend"] and hatch["n_spks"] == 16
     assert "stress_labeller" not in MatchaAdapter(load("experiment=round1")).export_state()["frontend"]
 
 
@@ -263,10 +273,10 @@ def bases(s2_data, tmp_path):
     other_labels = f"data.stress_labels={{sidecar:'{other_path}',sha256:'{other_sha}'}}"
     adapt = ("adapt=bas_10", f"engine.init_from={tmp_path / 'base.pt'}", SMALL, UNTRACKED)
     torch.manual_seed(0)
-    weights = MatchaAdapter(_cfg(s2_data, s2_data["labels"], SMALL)).build_model().state_dict()
+    weights = MatchaAdapter(_cfg(s2_data, s2_data["labels"], SMALL), speakers=BASE_MAP).build_model().state_dict()
 
     def export(cfg, labels=None):
-        return MatchaAdapter(cfg, stress_labels=labels).export_state() | {
+        return MatchaAdapter(cfg, speakers=BASE_MAP, stress_labels=labels).export_state() | {
             "config": {"arm": "round2_s2"},
             "model": weights,
         }
@@ -279,18 +289,27 @@ def bases(s2_data, tmp_path):
         "other": export(_cfg(s2_data, other_labels, SMALL), other),
         "other_store": other,
         "hatch": export(_cfg(s2_data, HATCH, UNTRACKED, SMALL)),
-        "checkpoint": {"model": weights, "adapter": {}, "identity": {}, "engine": {}},
+        "checkpoint": {"model": weights, "adapter": BASE_MAP.state(), "identity": {}, "engine": {}},
     }
 
 
+def _labelled(bases, loaded=True):
+    """An S2 adaptation on A4 labels (the base's map plus bas), with the loaded sidecar unless ``loaded=False``."""
+    return MatchaAdapter(bases["labelled_cfg"], speakers=ADAPT_MAP, stress_labels=bases["store"] if loaded else None)
+
+
+def _hatch(bases):
+    return MatchaAdapter(bases["hatch_cfg"], speakers=ADAPT_MAP)
+
+
 def test_check_init_accepts_a_base_with_this_runs_labeller(bases):
-    MatchaAdapter(bases["labelled_cfg"], stress_labels=bases["store"]).check_init(bases["labelled"])
-    MatchaAdapter(bases["hatch_cfg"]).check_init(bases["hatch"])  # hatch base, hatch adaptation (tests only)
-    MatchaAdapter(bases["hatch_cfg"]).check_init(bases["checkpoint"])  # no sidecar: weights shapes decide
+    _labelled(bases).check_init(bases["labelled"])
+    _hatch(bases).check_init(bases["hatch"])  # hatch base, hatch adaptation (tests only)
+    _hatch(bases).check_init(bases["checkpoint"])  # no sidecar: weights shapes decide
 
 
 def test_check_init_refuses_a_labelled_base_with_another_sidecar(bases):
-    adapter = MatchaAdapter(bases["labelled_cfg"], stress_labels=bases["store"])
+    adapter = _labelled(bases)
     with pytest.raises(StressLabelsError, match=f"sidecar sha256 {bases['other_store'].sha256}"):
         adapter.check_init(bases["other"])
     forged = bases["labelled"] | {
@@ -306,19 +325,19 @@ def test_check_init_refuses_a_labelled_base_with_another_sidecar(bases):
 
 def test_check_init_refuses_an_espeak_base_for_a_labelled_adaptation(bases):
     with pytest.raises(StressLabelsError, match="was not trained on A4 stress labels"):
-        MatchaAdapter(bases["labelled_cfg"], stress_labels=bases["store"]).check_init(bases["hatch"])
+        _labelled(bases).check_init(bases["hatch"])
 
 
 def test_check_init_refuses_a_labelled_base_through_the_hatch(bases):
     with pytest.raises(StressLabelsError, match=r"was trained on A4 stress labels.*no data.stress_labels"):
-        MatchaAdapter(bases["hatch_cfg"]).check_init(bases["labelled"])
+        _hatch(bases).check_init(bases["labelled"])
 
 
 def test_check_init_refuses_a_checkpoint_base_for_a_labelled_adaptation(bases):
     with pytest.raises(StressLabelsError, match=r"records no frontend.*can't prove which stress labeller"):
-        MatchaAdapter(bases["labelled_cfg"], stress_labels=bases["store"]).check_init(bases["checkpoint"])
+        _labelled(bases).check_init(bases["checkpoint"])
 
 
 def test_check_init_of_a_labelled_adaptation_needs_the_loaded_sidecar(bases):
     with pytest.raises(StressLabelsError, match="needs this run's loaded stress-label sidecar"):
-        MatchaAdapter(bases["labelled_cfg"]).check_init(bases["labelled"])
+        _labelled(bases, loaded=False).check_init(bases["labelled"])

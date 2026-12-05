@@ -11,6 +11,12 @@ Device and compile come from the environment, so the same file is the GPU gate:
 
 The S2 arm trains on A4 labels (research/26 A4): a synthetic sidecar (``ro_tts_frontend.testing``) labels the 10
 utterances, and every round2_s2 run names it.
+
+S2 is R1-spk plus stress ids (research/26 §3.1; changed with contract/exit-codes, these runs were single-speaker
+before): the 10 utterances hold 3 speakers, so every round2_s2 run sets ``data.n_spks=3``. An S2 adaptation from the
+S2 control run (its final export, which records the labeller) on 4 utterances of a further speaker (``adapt.jsonl``,
+labelled by the same sidecar) must start from the base's weights with the mean speaker row appended, condition every
+adaptation utterance on that row, and export the base's map plus the adaptation speaker.
 """
 
 import json
@@ -31,17 +37,24 @@ pytestmark = [
     pytest.mark.skipif(DEVICE == "cuda" and not torch.cuda.is_available(), reason="needs a GPU"),
 ]
 STEPS = 8
+N_SPK = 3  # speakers of the first 10 validation rows (bea, cau, dcs); asserted by the manifest fixture
 VOLATILE = ("time", "elapsed")  # wall clock differs by design
 
 
 @pytest.fixture(scope="module")
 def manifest(tmp_path_factory):
     d = tmp_path_factory.mktemp("manifests")
-    rows = VAL.read_text(encoding="utf-8").splitlines()[:10]
+    lines = [line for line in VAL.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = lines[:10]
+    train_speakers = {json.loads(r)["speaker"] for r in rows}
+    assert len(train_speakers) == N_SPK
+    other = next(json.loads(r)["speaker"] for r in lines if json.loads(r)["speaker"] not in train_speakers)
+    adapt = [r for r in lines if json.loads(r)["speaker"] == other][:4]  # one speaker outside the base map
     (d / "train.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    (d / "adapt.jsonl").write_text("\n".join(adapt) + "\n", encoding="utf-8")
     from ro_tts_frontend.testing import first_vowel_rolex, write_test_sidecar
 
-    parsed = [json.loads(r) for r in rows]
+    parsed = [json.loads(r) for r in rows + adapt]
     write_test_sidecar(parsed, d / "stress_labels.jsonl", first_vowel_rolex([r["text"] for r in parsed], d / "rolex"))
     return d / "train.jsonl"
 
@@ -54,22 +67,24 @@ def _labels(manifest):
     return f"data.stress_labels={{sidecar:'{path}',sha256:'{hashlib.sha256(path.read_bytes()).hexdigest()}'}}"
 
 
-def _run(manifest, root, *extra, check=True, env=None, experiment="round2_s2", steps=STEPS, val_every=5):
+def _run(manifest, root, *extra, check=True, env=None, experiment="round2_s2", steps=STEPS, val_every=5, valid=None):
     hw = ["engine.mixed_precision=no"] if DEVICE == "cpu" else []
     cmd = [
         sys.executable, "-m", "matcha.train_engine", f"experiment={experiment}", "seed=3",
-        f"data.train_filelist_path={manifest}", f"data.valid_filelist_path={manifest}",
+        f"data.train_filelist_path={manifest}", f"data.valid_filelist_path={valid or manifest}",
         "data.batch_size=2", "data.num_workers=2", "model.decoder.num_mid_blocks=1",
         f"engine.max_steps={steps}", "engine.save_every=4", "engine.log_every=1",
         f"engine.validation_every={val_every}",
         f"run_root={root}", "run_label=run", f"compile={str(COMPILE).lower()}", *hw,
-        *([_labels(manifest)] if experiment == "round2_s2" else []), *extra,
+        *([_labels(manifest), f"data.n_spks={N_SPK}"] if experiment == "round2_s2" else []), *extra,
     ]  # fmt: skip
     full_env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
     full_env.pop("MLFLOW_TRACKING_URI", None)
     res = subprocess.run(cmd, cwd=ROOT, env=full_env | (env or {}), capture_output=True, text=True, timeout=3600)
     if check:
-        assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-6000:]
+        # research/30 CR3 (exit-codes pin): a stop_after_step stop exits 4 ("stopped"), a finished run 0
+        stopped = any(o.startswith("engine.stop_after_step=") and o != "engine.stop_after_step=0" for o in extra)
+        assert res.returncode == (4 if stopped else 0), res.stdout[-3000:] + res.stderr[-6000:]
     return res
 
 
@@ -170,7 +185,8 @@ def test_mlflow_one_run_across_resume(manifest, tmp_path, monkeypatch):
     run = client.get_run(run_id)
     assert run.info.status == "FINISHED"
     assert run.data.tags["arm"] == "round2_s2" and run.data.tags["trainer"] == "ro_tts_train.engine"
-    assert run.data.tags["tags"] == "swara1,round2,s2"
+    assert run.data.tags["tags"] == "swara1,round2,s2,spk"  # S2 is a speaker arm (research/26 §3.1)
+    assert run.data.params["data.n_spks"] == str(N_SPK) and run.data.params["model.n_spks"] == str(N_SPK)
     assert run.data.params["model.n_stress"] == "3" and run.data.params["engine.clip_groups."] == "5.0"
     assert client.get_experiment(run.info.experiment_id).name == "round2-matcha"
     assert [m.step for m in client.get_metric_history(run_id, "train/loss")] == list(range(1, STEPS + 1))
@@ -198,8 +214,51 @@ def test_adaptation_starts_from_base_weights(manifest, tmp_path):
     res = _run(manifest, tmp_path / "early", "adapt=bas_10", f"engine.init_from={_dir(stopped)}", experiment="round1",
                steps=4, val_every=2, check=False)  # fmt: skip
     assert res.returncode != 0 and "is stopped, not finished" in res.stderr
+    # an S2 adaptation (a speaker arm, research/26 §3.1) refuses this single-speaker base before reading any data;
+    # the n_stress (stress_emb) refusal of check_init is tested in tests/test_engine_contract.py
     res = _run(manifest, tmp_path / "bad", *extra, experiment="round2_s2", steps=4, val_every=2, check=False)
-    assert res.returncode != 0 and "stress_emb" in res.stderr
+    assert res.returncode != 0 and "has no speaker map" in res.stderr
+
+
+def test_s2_adaptation_from_an_s2_base_uses_the_mean_row(manifest, controls, tmp_path):
+    """research/26 §3.1: an S2 adaptation is an R1-spk adaptation (the base's map, the mean row) on A4 labels."""
+    from hydra import compose, initialize_config_dir
+    from matcha.adapter import MatchaAdapter
+    from matcha.train_engine import base_state, build_datamodule, load_config, speaker_map
+
+    adapt_rows = manifest.parent / "adapt.jsonl"
+    extra = ["adapt=bas_10", f"engine.init_from={_dir(controls[0])}", "engine.export_steps=[2]"]
+    adapt = tmp_path / "adapt"
+    _run(adapt_rows, adapt, *extra, "data.batch_size=4", valid=manifest, steps=3, val_every=2)
+    assert _status(adapt) == "finished"
+    base = _final(controls[0])
+    export = torch.load(_dir(adapt) / "exports" / "step-000000002.pt", weights_only=True)
+    assert export["speaker_map"]["speakers"] == base["adapter"]["speaker_map"]["speakers"]
+    adapt_spk = export["speaker_map"]["adapt_speaker"]
+    assert adapt_spk is not None and export["speaker_ids"][adapt_spk] == N_SPK and export["n_spks"] == N_SPK + 1
+    assert export["model"]["spk_emb.weight"].shape == (N_SPK + 1, 64)
+    assert export["frontend"]["stress_mode"] == "factorised" and "stress_labeller" in export["frontend"]
+    # step 0: what the adapter builds from the base, before any optimizer step
+    with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base="1.3"):
+        cfg = load_config(
+            compose(
+                "train_engine.yaml",
+                overrides=["experiment=round2_s2", *extra[:2], f"data.n_spks={N_SPK}", "model.decoder.num_mid_blocks=1",
+                           f"data.train_filelist_path={adapt_rows}", f"data.valid_filelist_path={manifest}",
+                           _labels(manifest), "data.num_workers=0"],
+            )
+        )  # fmt: skip
+    speakers = speaker_map(cfg)
+    assert speakers.n_rows == N_SPK + 1 and speakers.adapt_speaker == adapt_spk
+    model = MatchaAdapter(cfg, speakers=speakers).build_model()
+    MatchaAdapter(cfg, speakers=speakers).init_weights(model, base_state(cfg))  # the engine's init_from hook
+    got = {k: v.cpu() for k, v in model.state_dict().items()}
+    want = {k: v.cpu() for k, v in base["model"].items()}
+    rows, base_rows = got.pop("spk_emb.weight"), want.pop("spk_emb.weight")
+    assert torch.equal(rows[:N_SPK], base_rows) and torch.equal(rows[N_SPK], base_rows.mean(0))  # the mean row
+    assert _same(got, want)  # every other tensor, the stress table included
+    ds = build_datamodule(cfg, speakers).trainset
+    assert {ds[i]["spk"] for i in range(len(ds))} == {N_SPK}  # every adaptation utterance gets the mean row
 
 
 def test_init_weights_are_the_base_checkpoint(manifest, tmp_path):

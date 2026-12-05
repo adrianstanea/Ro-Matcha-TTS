@@ -13,6 +13,11 @@ script to print the values of the current code):
 - Step 0 of round1_spk (full size, train mode, a fixed ragged batch of 3, global seed 5 before the forward):
   the three losses, every parameter gradient after ``backward`` of their sum, and the RNG state afterwards are
   the same bytes as before the change.
+
+round2_s2 RE-CAPTURED (research/26 §3.1, contract/exit-codes): S2 is R1-spk plus factorised stress ids, so it now
+builds with the 16-speaker map (as round1_spk does here) and resolves to data.n_spks 16 with the "spk" tag. Its
+state, rng and config values change by design and were re-captured from this code in bogdan/ro-tts-matcha:latest;
+every other value (round1, round1_marks, round1_spk, step0_round1_spk) is unchanged.
 """
 
 import hashlib
@@ -30,22 +35,25 @@ SEED = 1
 SPEAKERS = tuple(f"s{i:02d}" for i in range(16))
 ARMS = ("round1", "round1_marks", "round2_s2", "round1_spk")
 EXPECTED = {  # computed from 7613dfe in bogdan/ro-tts-matcha:latest, 2026-12-04 (see the module docstring)
-    "state": {  # round1 and round2_s2 equal test_default_arms_unchanged.py's values (computed at 03f58b2)
+    "state": {  # = test_default_arms_unchanged.py's values (round1 at 03f58b2; round2_s2 re-captured there too)
         "round1": "4de043b6cb9d0aaa05ac152414d4fe021972fa9e63cf63addb2c76ffc943fdc5",
         "round1_marks": "4de043b6cb9d0aaa05ac152414d4fe021972fa9e63cf63addb2c76ffc943fdc5",
-        "round2_s2": "f4b68aededa5b47fd0d2cb36dedfa5fe44473daf7af3f41d41f469c9a7167dee",
+        # re-captured (S2 = R1-spk + stress); was f4b68aed... single-speaker
+        "round2_s2": "df99ded11db297b5620d624e82a7f144b40f2c8e97cfe483d486eaaf46d7df28",
         "round1_spk": "521ef5c3aa5937aa2b9e75f54cc64cb53840977275d0895362bf87565efedcd8",
     },
     "rng": {
         "round1": "144d8467e5c0e72679f6704349bbd7ea96be493ed31fe22785658875d7915f87",
         "round1_marks": "144d8467e5c0e72679f6704349bbd7ea96be493ed31fe22785658875d7915f87",
-        "round2_s2": "9684d60daefae45bd07e811c952cc9c9b7122cb2e4009570433c9d060dd0f898",
+        # re-captured; was 9684d60d... single-speaker
+        "round2_s2": "0c1990f9ab6b0fe8e61917e9d57625efdf77f2ff083629c2e51df47d3fcf837d",
         "round1_spk": "ddb2d38fc5a2dd526951f053d9bc0200f8d785fa84739e9ba199a9c680a08fc3",
     },
     "config": {
         "round1": "a8328f720163238b00af4ff6fc9edfcac95de397f6d749bb90614b81f267584a",
         "round1_marks": "baca3764856d6c9404b911fab72735d5da84d8316746f222d0ba1a328aa4d51c",
-        "round2_s2": "af28dd7d71b66f2605f254d8e387b474db526d92bddef579cf7f74e9825b74ed",
+        # re-captured; was af28dd7d... single-speaker
+        "round2_s2": "e22e28d5d7ec605c8e52cb5dc2545b4f1150278ebb1851db302890c8bb2bad5e",
         "round1_spk": "d80ef7b23d8a9ed165d86138a35cc35e6f9be5d5e325e0664348e099cce7edd6",
     },
     "step0_round1_spk": "f342d0f812661b5cb19db7a8c7a108d53c6e03a0a9151ca675385542d7bde261",
@@ -84,7 +92,7 @@ def cfg(arm: str, *extra: str):
 
 
 def speakers_for(arm: str):
-    if arm != "round1_spk":
+    if arm not in ("round1_spk", "round2_s2"):  # round2_s2 = R1-spk + stress ids (research/26 §3.1)
         return None
     from ro_tts_data.speakers import SpeakerMap
 
