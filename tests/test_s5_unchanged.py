@@ -79,7 +79,8 @@ EXPECTED = {
         "mel": "236ae5d5f0d705c7f40f2b9b161f76aa2b645312fdf14aacdb7f477ede5ce5f2"
     }
 }
-EXTRA = {  # A4 and A15: round2_s2 names its A4′ sidecar; h31_b1 its (dummy) feature cache. Neither is read to build the model.
+# A4 and A15: round2_s2 names its A4′ sidecar; h31_b1 its (dummy) feature cache. Neither is read to build the model.
+EXTRA = {
     "round2_s2": ["data.stress_labels={sidecar:'/store/stress/labels.jsonl',sha256:'" + "0" * 64 + "'}"],
     "h31_b1": [
         "data.word_features.zscore_stats=" + "a" * 64, "data.word_features.cache_key=" + "b" * 64,

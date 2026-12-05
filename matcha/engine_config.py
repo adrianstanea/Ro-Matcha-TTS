@@ -336,8 +336,9 @@ class MatchaRunConfig(_Strict):
 
     def _check_stress_labels(self) -> None:
         """A4 and A15: a model that takes stress ids (S2's embedding, S5's duration predictor:
-        ``model.needs_stress_ids``, which ``_consistent`` ties to stress_mode factorised) needs the A4′ labeller sidecar
-        (or, in tests and gates only, the espeak_legacy hatch); the other arms have no stress ids, so they refuse both."""
+        ``model.needs_stress_ids``, which ``_consistent`` ties to stress_mode factorised) needs the A4′ labeller
+        sidecar (or, in tests and gates only, the espeak_legacy hatch); the other arms have no stress ids, so they
+        refuse both."""
         d = self.data
         if not self.model.needs_stress_ids:
             if d.stress_labels is not None or d.stress_labels_source is not None:

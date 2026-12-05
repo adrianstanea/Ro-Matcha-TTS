@@ -14,7 +14,9 @@ same keys as Grad-TTS's: ``seed``, ``adapt``, ``engine.run_dir``, ``engine.run_u
 ``matcha/train.py`` (Lightning) is legacy, kept as the porting-gate reference.
 S2 (round2_s2, research/26 A4 and A15): ``data.stress_labels={sidecar:'<path>',sha256:'<hex>'}`` names the A4′
 labeller sidecar; the datamodule reads it once (sha256 checked) and both datasets take their stress ids (0-3, 3
-unknown) from its labels; the adapter checks its 4 ids against ``model.n_stress``.
+unknown) from its labels; the adapter checks its 4 ids against ``model.n_stress_ids``. S5 (round2_s5 = R1-spk plus
+stress ids into the duration predictor only, research/35 §2) reads the same sidecar; its ids fit the DP embedding
+(``n_stress_ids`` = ``dp_stress.n``), not ``n_stress`` (0).
 """
 
 from __future__ import annotations

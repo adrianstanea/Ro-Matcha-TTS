@@ -97,7 +97,9 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             n_stress,
             word_dim=word_dim,
             word_dropout=float(wf.get("dropout", 0.0)) if word_dim > 0 else 0.0,
-            dp_stress=None if dp_stress is None else (int(dp_stress["n"]), int(dp_stress["dim"]), int(dp_stress["seed"])),
+            dp_stress=(
+                None if dp_stress is None else (int(dp_stress["n"]), int(dp_stress["dim"]), int(dp_stress["seed"]))
+            ),
         )
         self.dp_stress = dp_stress is not None
 

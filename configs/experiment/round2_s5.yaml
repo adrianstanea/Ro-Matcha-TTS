@@ -7,6 +7,10 @@
 # n_stress 0: the encoder gets no stress. dp_stress: nn.Embedding(4, 64) over S2's 4 ids (0 unstressed, 1 primary,
 # 2 secondary, 3 unknown; research/26 A15 b), concatenated to the detached DP input through 64 zero-initialised extra
 # input channels of the DP's first layer, so step 0 equals R1-spk's.
+# Step 0: the forward and the three losses equal R1-spk's bit for bit (gate P1). The first update does not: the new
+# DP weights get a gradient at step 0, which enters the clip norm of their group (Matcha: the one global group, 5.0),
+# so every weight in that group is scaled as the treatment's own norm says. This is part of the treatment, as it is
+# for S2's stress embedding; the A12(f) A/A check is on R1-spk, not on S5.
 defaults:
   - round1_spk
   - _self_
