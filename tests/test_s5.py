@@ -1,16 +1,20 @@
 """S5, lexical stress into the duration predictor only (research/35 §2; docs/collab/contract/S5-G1-brief.md).
 
 Pre-registered CPU gates (the criteria were fixed in the brief and written here before the S5 code was run). S5 =
-``experiment=round2_s5``: R1-spk plus ``model.dp_stress={n: 3, dim: 64}``, ``model.n_stress=0``, stress ids from the
-A4 sidecar (``data.stress_mode=factorised``, ``data.stress_labels``). P0 (every existing arm unchanged) is
-tests/test_s5_unchanged.py; P5 (inference) is in tests/test_backend.py; P4 (V100) is not a CPU gate.
+``experiment=round2_s5``: R1-spk plus ``model.dp_stress={n: 4, dim: 64}``, ``model.n_stress=0``, stress ids from the
+A4′ sidecar (``data.stress_mode=factorised``, ``data.stress_labels``). Since research/26 A15 (b) the ids are 0
+unstressed, 1 primary, 2 secondary, 3 unknown, the same 4 as S2's; the first version of these gates (on the launch
+pin 649e8f9) had 3. P0 (every existing arm unchanged) is tests/test_s5_unchanged.py; P5 (inference) is in
+tests/test_backend.py; P4 (V100) is not a CPU gate.
 
 - **P1, zero init = R1-spk at step 0.** Built after the same ``set_seed`` with the same speaker map: S5's
   ``state_dict`` is R1-spk's (same keys in the same order, same bytes) plus exactly ``encoder.proj_w.conv_1_extra``
-  (zero, (filter_channels_dp, 64, kernel)) and ``encoder.dp_stress_emb.weight`` ((3, 64), nonzero, drawn from the
+  (zero, (filter_channels_dp, 64, kernel)) and ``encoder.dp_stress_emb.weight`` ((4, 64), nonzero, drawn from the
   derived seed); the global RNG state after building is the same. Full size, train mode, the same batch and global
-  seed (S5's with nonzero stress ids): the three losses, every shared gradient and the RNG state afterwards are
-  bitwise equal (``torch.equal``). Eval-mode synthesis with a generator: every output tensor is bitwise equal.
+  seed (S5's with stress ids 0-3, unknown included): the three losses, every shared gradient and the RNG state afterwards are
+  bitwise equal (``torch.equal``). Eval-mode synthesis with a generator: every output tensor is bitwise equal. Every
+  id reaches the duration predictor: with the DP's extra weights set nonzero, the 4 constant id sequences 0, 1, 2, 3
+  give 4 different ``logw`` (the unknown id 3 is its own row, not dropped or folded into another).
 - **P2, gradient routing**, one backward from the zero init: ``conv_1_extra`` gets a nonzero gradient from
   ``dur_loss`` and none from ``prior_loss`` or ``diff_loss``; the embedding gets none from ``prior_loss`` or
   ``diff_loss`` (and an exact zero from ``dur_loss``, through the zero weights). After one Adam step on the total
@@ -19,12 +23,15 @@ tests/test_s5_unchanged.py; P5 (inference) is in tests/test_backend.py; P4 (V100
   "None" means no gradient or an all-zero one.
 - **P3, data**: for every item of the train and validation sets, the S5 datamodule's tokens (and mels, speaker
   ids) are byte-identical to R1-spk's, its stress ids equal S2's for the same sidecar (and are not all zero);
-  building draws no RNG. A missing sidecar is refused: no ``data.stress_labels`` (config), a sidecar path that
-  doesn't exist, and a sidecar without one of the manifest's utterances.
+  building draws no RNG. The sidecar's RoLEX lacks the words of one row, so that row's ids hold the unknown id 3,
+  which the S5 datamodule keeps (as S2's does). A missing sidecar is refused: no ``data.stress_labels`` (config), a
+  sidecar path that doesn't exist, and a sidecar without one of the manifest's utterances. The adapter checks the
+  sidecar's 4 ids against the DP embedding's ``n`` (``StressLabelStore.check_n_stress``): accepted for S5
+  (``n_stress`` 0, ``dp_stress.n`` 4), refused for a 3-row DP embedding.
 - **Config**: round2_s5 equals round1_spk except arm, round, run name, tags, stress mode, ``dp_stress`` and the
   sidecar; the derived embedding seed depends on the run seed. Refused: round2_s5 without a sidecar, without
-  ``dp_stress``, with ``n_stress`` 3, with one speaker, with ``stress_mode`` none, ``dp_stress`` on another arm,
-  ``dp_stress`` with word features, ``n`` other than 3, ``dim`` 0, unknown keys; the espeak_legacy hatch rules are
+  ``dp_stress``, with ``n_stress`` 4, with one speaker, with ``stress_mode`` none, ``dp_stress`` on another arm,
+  ``dp_stress`` with word features, ``n`` other than 4 (3, the pre-A15 value, included), ``dim`` 0, unknown keys; the espeak_legacy hatch rules are
   S2's (refused on a tracked run, exclusive with the sidecar). The resolved config and the identity record
   ``dp_stress``.
 - **Model refusals** (part of P5): an S5 encoder refuses a forward without stress ids and refuses ids for the
@@ -81,12 +88,14 @@ def build(arm: str, seed: int = SEED):
 
 
 def stress_ids(batch: dict) -> torch.Tensor:
-    """Nonzero per-token ids (0/1/2) on the valid positions, 0 in the padding, as the collate pads them."""
+    """Per-token ids 0-3 (3 = unknown, research/26 A15 b) on the valid positions, 0 in the padding, as the collate
+    pads them; every id occurs."""
     g = torch.Generator().manual_seed(11)
-    ids = torch.randint(0, 3, batch["x"].shape, generator=g)
+    ids = torch.randint(0, 4, batch["x"].shape, generator=g)
     for i, n in enumerate(batch["x_lengths"]):
         ids[i, n:] = 0
-    assert ids.any()
+    valid = torch.cat([ids[i, :n] for i, n in enumerate(batch["x_lengths"])])
+    assert set(valid.tolist()) == {0, 1, 2, 3}
     return ids
 
 
@@ -104,8 +113,8 @@ def test_p1_state_dict_is_r1spk_plus_two_entries_and_the_rng_is_untouched():
     extra, emb = a["encoder.proj_w.conv_1_extra"], a["encoder.dp_stress_emb.weight"]
     dp = c.model.encoder.duration_predictor_params
     assert extra.shape == (dp.filter_channels_dp, 64, dp.kernel_size) and not extra.any()
-    assert emb.shape == (3, 64) and emb.dtype == torch.float32 and emb.abs().sum() > 0
-    assert torch.equal(emb, torch.randn(3, 64, generator=torch.Generator().manual_seed(dp_stress_seed(SEED))))
+    assert emb.shape == (4, 64) and emb.dtype == torch.float32 and emb.abs().sum() > 0
+    assert torch.equal(emb, torch.randn(4, 64, generator=torch.Generator().manual_seed(dp_stress_seed(SEED))))
     assert torch.equal(rng_s5, rng_spk)
     other = build("round2_s5", seed=2)[1].state_dict()["encoder.dp_stress_emb.weight"]
     assert not torch.equal(other, emb)  # the derived seed follows the run seed
@@ -140,6 +149,21 @@ def test_p1_synthesis_is_bitwise_r1spks():
     assert outs[0].keys() == outs[1].keys()
     for k in outs[0]:
         assert torch.equal(outs[0][k], outs[1][k]), k
+
+
+def test_p1_every_stress_id_reaches_the_duration_predictor_unknown_included():
+    _, s5, _ = build("round2_s5")
+    s5.eval()
+    extra = s5.encoder.proj_w.conv_1_extra
+    with torch.no_grad():
+        extra.copy_(torch.randn(extra.shape, generator=torch.Generator().manual_seed(0)))
+    batch = ragged_batch()
+    x, xl, sp = batch["x"], batch["x_lengths"], s5.spk_emb(batch["spks"])
+    with torch.no_grad():
+        logw = [s5.encoder(x, xl, sp, dp_stress=torch.full_like(x, k))[1] for k in range(4)]
+    for i in range(4):
+        for j in range(i + 1, 4):
+            assert not torch.equal(logw[i], logw[j]), (i, j)
 
 
 # --- P2: gradient routing --------------------------------------------------------------------------------------
@@ -200,10 +224,12 @@ def s5_data(tmp_path):
     for k, r in enumerate(ROWS):
         wav = wavs / f"{r['id']}.wav"
         sf.write(wav, 0.1 * np.sin(np.arange(6000) * (0.05 + 0.01 * k)).astype(np.float32), 22050)
-        rows.append(r | {"audio": str(wav)})
+        # ro_tts_data.contracts.ManifestRow (speaker_map reads the manifest through it): the provenance fields too
+        rows.append(r | {"audio": str(wav), "audio_source": "original", "text_seen_in_train": False})
     manifest = tmp_path / "train.jsonl"
     manifest.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
-    lex = first_vowel_rolex([r["text"] for r in rows], tmp_path / "rolex.txt")
+    # u3's words are not in the RoLEX: A4′ labels them unknown (id 3, research/26 A15 a-b)
+    lex = first_vowel_rolex([r["text"] for r in rows if r["id"] != "u3"], tmp_path / "rolex.txt")
     sidecar = tmp_path / "labels.jsonl"
     sha = write_test_sidecar(rows, sidecar, lex)
     return {"rows": rows, "manifest": manifest, "lex": lex, "sidecar": sidecar, "sha": sha,
@@ -212,7 +238,7 @@ def s5_data(tmp_path):
 
 def _cfg(d, arm, *extra):
     m = d["manifest"]
-    spk = ["data.n_spks=3"] if arm in ("round1_spk", "round2_s5") else []
+    spk = ["data.n_spks=3"] if arm in ("round1_spk", "round2_s2", "round2_s5") else []  # the speaker arms
     return load(
         f"experiment={arm}", f"data.train_filelist_path={m}", f"data.valid_filelist_path={m}", "data.num_workers=0",
         *spk, *extra,
@@ -227,12 +253,13 @@ def test_p3_tokens_are_r1spks_and_stress_ids_are_s2s(s5_data):
     speakers = speaker_map(s5_cfg)
     s5 = build_datamodule(s5_cfg, speakers)
     spk = build_datamodule(spk_cfg, speaker_map(spk_cfg))
-    s2 = build_datamodule(_cfg(s5_data, "round2_s2", s5_data["labels"]), None)
+    s2_cfg = _cfg(s5_data, "round2_s2", s5_data["labels"])
+    s2 = build_datamodule(s2_cfg, speaker_map(s2_cfg))
     assert torch.equal(rng, torch.get_rng_state())
     assert speakers == speaker_map(spk_cfg)
     for split in ("trainset", "validset"):
         a_set, b_set, c_set = (getattr(dm, split) for dm in (s5, spk, s2))
-        stressed = 0
+        stressed, unknown = 0, {}
         for i in range(len(a_set)):
             assert len({ds.filepaths_and_text[i]["id"] for ds in (a_set, b_set, c_set)}) == 1  # the same order
             a, b, c = a_set[i], b_set[i], c_set[i]
@@ -240,8 +267,23 @@ def test_p3_tokens_are_r1spks_and_stress_ids_are_s2s(s5_data):
             assert torch.equal(a["y"], b["y"]) and a["spk"] == b["spk"]
             assert torch.equal(a["x"], c["x"]) and torch.equal(a["stress"], c["stress"])
             stressed += bool(a["stress"].any())
+            unknown[a_set.filepaths_and_text[i]["id"]] = int((a["stress"] == 3).sum())
         assert stressed == len(a_set)
+        assert unknown["u3"] > 0 and unknown["u1"] == unknown["u2"] == 0  # the OOV row is unknown, the others labelled
     assert torch.equal(rng, torch.get_rng_state())
+
+
+def test_p3_the_sidecar_is_checked_against_the_dp_embedding_rows(s5_data):
+    from ro_tts_frontend.s2_labels import StressLabelStore
+
+    c = _cfg(s5_data, "round2_s5", s5_data["labels"])
+    assert (c.model.n_stress, c.model.dp_stress.n) == (0, 4)
+    store = StressLabelStore.load(s5_data["sidecar"], s5_data["sha"])
+    MatchaAdapter(c, speakers=speaker_map(c), stress_labels=store)  # accepted: 4 ids, 4 DP embedding rows
+    three = c.model.dp_stress.model_copy(update={"n": 3})  # a pre-A15 3-row DP embedding (the config refuses n 3)
+    bad = c.model_copy(update={"model": c.model.model_copy(update={"dp_stress": three})})
+    with pytest.raises(StressLabelsError, match="has 4 stress ids.*has 3 rows"):
+        MatchaAdapter(bad, speakers=speaker_map(c), stress_labels=store)
 
 
 def test_p3_a_missing_sidecar_is_refused(s5_data, tmp_path):
@@ -264,7 +306,7 @@ def test_round2_s5_is_round1_spk_plus_dp_stress():
     s5, spk = load("experiment=round2_s5", LABELS), load("experiment=round1_spk")
     a, b = s5.model_dump(mode="json", by_alias=True), spk.model_dump(mode="json", by_alias=True)
     assert (a["arm"], a["round"], a["run_name"]) == ("round2_s5", "round2", "round2-s5")
-    assert a["model"]["dp_stress"] == {"n": 3, "dim": 64} and a["model"]["n_stress"] == 0
+    assert a["model"]["dp_stress"] == {"n": 4, "dim": 64} and a["model"]["n_stress"] == 0
     assert (a["model"]["n_spks"], a["data"]["stress_mode"]) == (16, "factorised")
     assert a["data"]["stress_labels"] == {"sidecar": "/store/stress/labels.jsonl", "sha256": SHA}
     assert s5.engine.experiment == "round2-matcha"
@@ -279,12 +321,12 @@ def test_round2_s5_is_round1_spk_plus_dp_stress():
             d["engine"].pop(k)
     assert a == b
     ident = s5.identity_config(speakers_for("round2_s5").state())
-    assert ident["model"]["dp_stress"] == {"n": 3, "dim": 64} and ident["stress_labels_sha256"] == SHA
+    assert ident["model"]["dp_stress"] == {"n": 4, "dim": 64} and ident["stress_labels_sha256"] == SHA
 
 
-@pytest.mark.parametrize("arm", ["round1", "round1_marks", "round1_spk"])
+@pytest.mark.parametrize("arm", ["round1", "round1_marks", "round1_spk", "round2_s2"])
 def test_default_arms_have_no_dp_stress_key(arm):
-    c = load(f"experiment={arm}")
+    c = load(f"experiment={arm}", *([LABELS] if arm == "round2_s2" else []))
     assert "dp_stress" not in c.model_dump(mode="json", by_alias=True)["model"]
     assert "dp_stress" not in c.identity_config()["model"]
 
@@ -300,15 +342,15 @@ B1_DATA = (
     [
         (["experiment=round2_s5"], "needs data.stress_labels"),
         (["experiment=round2_s5", LABELS, "model.dp_stress=null"], "needs model.dp_stress"),
-        (["experiment=round2_s5", LABELS, "model.n_stress=3"], "n_stress must be 0"),
+        (["experiment=round2_s5", LABELS, "model.n_stress=4"], "n_stress must be 0"),
         (["experiment=round2_s5", LABELS, "data.stress_mode=none"], "doesn't match data.stress_mode"),
         (["experiment=round2_s5", LABELS, "data.n_spks=1"], "n_spks"),
-        (["experiment=round2_s5", LABELS, "model.dp_stress.n=2"], "dp_stress.n"),
+        (["experiment=round2_s5", LABELS, "model.dp_stress.n=3"], "dp_stress.n"),  # the pre-A15 3 ids
         (["experiment=round2_s5", LABELS, "model.dp_stress.dim=0"], "dp_stress.dim"),
         (["experiment=round2_s5", LABELS, "+model.dp_stress.bias=true"], "dp_stress.bias"),
-        (["experiment=round1_spk", "model.dp_stress={n:3,dim:64}"], "takes no model.dp_stress"),
-        (["experiment=round2_s2", LABELS, "model.dp_stress={n:3,dim:64}"], "takes no model.dp_stress"),
-        (["experiment=h31_b1", *B1_DATA, "arm=round2_s5", "model.dp_stress={n:3,dim:64}", "data.stress_mode=factorised",
+        (["experiment=round1_spk", "model.dp_stress={n:4,dim:64}"], "takes no model.dp_stress"),
+        (["experiment=round2_s2", LABELS, "model.dp_stress={n:4,dim:64}"], "takes no model.dp_stress"),
+        (["experiment=h31_b1", *B1_DATA, "arm=round2_s5", "model.dp_stress={n:4,dim:64}", "data.stress_mode=factorised",
           LABELS], "not both"),
         (["experiment=round2_s5", HATCH], r"tests and gates only.*MLflow-tracked"),
         (["experiment=round2_s5", LABELS, HATCH, UNTRACKED], "exclusive"),

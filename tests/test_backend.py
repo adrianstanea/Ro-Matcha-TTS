@@ -58,7 +58,11 @@ CRITERIA (fixed before the backend was first run):
   with them zero it changes nothing, bit for bit (stress has no other path). The text path equals the training
   dataset's (tokens R1-spk's, ids the sidecar's). Refused: the export without a labeller, an S5 item without one
   stress id per token, an S5 config without stress ids (stress_mode none) or without ``dp_stress``. R1-spk exports
-  are unaffected: tests/test_s5_unchanged.py pins an R1-spk export's weights and mel to the launch pin's.
+  are unaffected: tests/test_s5_unchanged.py pins an R1-spk export's weights and mel to the S5 base's (the A4′
+  commit). A4′ (research/26 A15 b, added when S5 moved onto contract/a4prime): the DP embedding has the 4 ids, the
+  export records ``dp_stress`` ``{n: 4, dim: 64}``, ``load`` checks the labeller's 4 ids against ``dp_stress.n`` (an
+  export whose DP embedding has 3 rows is refused), and words the RoLEX lacks reach the DP as the unknown id 3, for
+  the labeller's ids and around an oracle target alike, and synthesise.
 """
 
 import json
@@ -675,7 +679,8 @@ def test_a_pre_a15_s2_export_is_refused(a4, tmp_path):
 
 @pytest.fixture(scope="module")
 def s5(tmp_path_factory):
-    """A round2_s5 export trained on a synthetic A4 sidecar over its training rows (and the oracle text)."""
+    """A round2_s5 export trained on a synthetic A4′ sidecar over its training rows (and the oracle text); a speaker
+    arm at its own n_spks (16): one row of each of the 16 validation speakers."""
     from ro_tts_frontend.testing import first_vowel_rolex, write_test_sidecar
 
     root = tmp_path_factory.mktemp("round2_s5")
@@ -711,11 +716,12 @@ def test_s5_export_records_dp_stress_and_the_labeller(s5):
     from ro_tts_frontend.s2_labels import StressLabelStore
 
     raw = torch.load(s5["export"], weights_only=True)
-    assert raw["config"]["arm"] == "round2_s5" and raw["config"]["model"]["dp_stress"] == {"n": 3, "dim": 64}
+    assert raw["config"]["arm"] == "round2_s5" and raw["config"]["model"]["dp_stress"] == {"n": 4, "dim": 64}
     assert raw["config"]["model"]["n_stress"] == 0 and raw["frontend"]["stress_mode"] == "factorised"
     assert raw["frontend"]["stress_labeller"] == StressLabelStore.load(s5["sidecar"], s5["sha"]).export_state()
     weights = raw["model"]
-    assert weights["encoder.dp_stress_emb.weight"].shape == (3, 64)
+    assert weights["encoder.dp_stress_emb.weight"].shape == (4, 64)
+    assert raw["n_spks"] == 16 and weights["spk_emb.weight"].shape[0] == 16
     assert weights["encoder.proj_w.conv_1_extra"].any()  # trained 2 steps: no longer zero
     assert not any(k.startswith("encoder.stress_emb") for k in weights)
     summary = check_backend(lambda: MatchaBackend(stress_labeller=_labeller(s5["lex"])), s5["export"])
@@ -738,7 +744,7 @@ def test_s5_ids_go_to_the_duration_predictor_only(s5):
         tokens, stress = b.encode(JOACA, override)
         assert calls.pop() == (None, [stress])  # no encoder stress; the DP gets encode's ids
     assert calls == []
-    labels = b.stress_labeller.labels(JOACA)  # the full-pipeline source: the A4 labeller's ids
+    labels = b.stress_labeller.labels(JOACA)  # the full-pipeline source: the A4′ labeller's ids
     phonemes = b._phonemizer([normalize(JOACA)])[0]
     enc = encode_labelled(JOACA, phonemes, labels, add_blank=b.cfg.data.add_blank, blank_id=0)
     assert b.encode(JOACA) == (enc.tokens, enc.stress) and any(enc.stress)
@@ -807,3 +813,38 @@ def test_s5_refusals(s5, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="needs per-token stress ids"):  # the model itself refuses no ids
         b.model.synthesise(torch.tensor([tokens]), torch.tensor([len(tokens)]), n_timesteps=2,
                            spks=torch.tensor([0]), generator=torch.Generator().manual_seed(1))  # fmt: skip
+
+
+@needs_manifest
+def test_s5_unknown_words_reach_the_duration_predictor_as_id_3(s5):
+    """A15 b: words the RoLEX lacks get the unknown id 3, which goes to the DP (only) from both sources, the A4′
+    labeller and around an oracle target, and synthesises; the oracle target keeps the oracle's stress."""
+    b = _s5_backend(s5)
+    calls = _spy_encoder(b)
+    code = sorted(b.export.speaker_ids)[0]
+    text = "Zuluma bapera tikalo parc."  # invented words: not in the synthetic RoLEX (parc is)
+    target = (StressTarget("bapera", ("ba", "pe", "ra"), 2),)
+    for override in (None, target):
+        tokens, stress = b.encode(text, override)
+        assert len(stress) == len(tokens) and 3 in stress
+        (out,) = b.synthesise([SynthItem("u", text, speaker=code, stress_override=override)], SAMPLING)
+        assert out.failure is None and out.mel.shape[1] > 0 and np.isfinite(out.mel).all()
+        assert calls.pop() == (None, [stress])  # the DP gets the ids, 3 included; the encoder gets none
+    plain, oracle = b.encode(text)[1], b.encode(text, target)[1]
+    assert plain.count(3) >= 4 and oracle.count(3) < plain.count(3) and 1 in oracle
+
+
+@needs_manifest
+def test_s5_load_checks_the_labeller_against_the_dp_embedding_rows(s5):
+    """``load`` checks the labeller's 4 ids against ``model.dp_stress.n`` (not ``n_stress``, which S5 keeps at 0): a
+    DP embedding of 3 rows (the pre-A15 S5) is refused, whatever the config validator would say."""
+    from matcha.backend import check_stress_labeller
+
+    b = _s5_backend(s5)
+    assert b.cfg.model.dp_stress.n == 4 and b.cfg.model.n_stress == 0
+    three = b.cfg.model.dp_stress.model_copy(update={"n": 3})
+    cfg = b.cfg.model_copy(update={"model": b.cfg.model.model_copy(update={"dp_stress": three})})
+    meta = torch.load(s5["export"], weights_only=True)["frontend"]["stress_labeller"]
+    assert check_stress_labeller(b.cfg, meta, _labeller(s5["lex"])) is True
+    with pytest.raises(ValueError, match="has 4 stress ids.*has 3 rows"):
+        check_stress_labeller(cfg, meta, _labeller(s5["lex"]))
