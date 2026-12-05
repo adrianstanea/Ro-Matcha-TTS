@@ -67,7 +67,7 @@ def test_round1_has_no_stress_parameters_and_zero_stress():
 
 def test_round2_s2_starts_identical_to_baseline():
     batch, model = _batch_and_model("round2_s2")
-    assert model.encoder.stress_emb.weight.shape[0] == 3 and model.n_spks == 16
+    assert model.encoder.stress_emb.weight.shape[0] == 4 and model.n_spks == 16
     assert int((batch["stress"] == 1).sum()) > 0
     x, xl = batch["x"], batch["x_lengths"]
     model.eval()

@@ -1,7 +1,9 @@
 # @package _global_
 # LEGACY Lightning path, kept only as the reference for the engine porting gate (tests/test_engine_port.py).
 # Round arms train through matcha/train_engine.py (configs/experiment/round2_s2.yaml).
-# Round 2, arm S2: factorised stress embedding. Same tokens and alignment as round1; only the per-phoneme stress id (0/1/2) is added to the phoneme embedding.
+# Round 2, arm S2: factorised stress embedding. Same tokens and alignment as round1; only the per-phoneme stress id is
+# added to the phoneme embedding. 4 rows as the engine arm since research/26 A15 b (this reference path feeds
+# espeak-ng's ids 0-2; row 3, unknown, is the A4′ labels').
 #   python matcha/train.py experiment=lightning/round2_s2 seed=<s>
 defaults:
   - override /data: swara_round1.yaml
@@ -11,7 +13,7 @@ run_name: round2-s2
 data:
   stress_mode: factorised
 model:
-  n_stress: 3
+  n_stress: 4
 trainer:
   max_steps: 1125000 # arXiv:2603.24116: 1.125M iterations, batch 16
   deterministic: true # bitwise-reproducible runs and resume on the GPU (docs/ROUND1.md section 8)

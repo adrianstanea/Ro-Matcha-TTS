@@ -78,15 +78,15 @@ class WordFeaturesData(_Strict):
 
 
 class StressLabelsData(_Strict):
-    """``data.stress_labels``: the A4 labeller sidecar the S2 arm trains on (research/26 A4, ADR 0021 item 5),
-    written by ``ro_tts_frontend.stress_labels.write_stress_sidecar``; ``sha256`` is its content hash, checked
-    when the datamodule loads it and recorded in the run identity as ``stress_labels_sha256``."""
+    """``data.stress_labels``: the A4′ labeller sidecar the S2 arm trains on (research/26 A4 and A15, ADR 0021
+    item 5 and its addendum; schema 3, built by ``python -m ro_tts_frontend.sidecar_build``); ``sha256`` is its
+    content hash, checked when the datamodule loads it and recorded in the run identity as ``stress_labels_sha256``."""
 
     sidecar: Name
     sha256: Sha256
 
 
-# The escape hatch for tests and gates only: factorised stress ids from espeak-ng's own marks, as before A4.
+# The escape hatch for tests and gates only: factorised stress ids from espeak-ng's own marks (ids 0-2), as before A4.
 ESPEAK_LEGACY = "espeak_legacy"
 
 
@@ -115,7 +115,7 @@ class DataConfig(_Strict):
     load_durations: bool
     stress_mode: Literal["none", "factorised", "marks"]
     word_features: WordFeaturesData | None = None
-    stress_labels: StressLabelsData | None = Field(None, description="the A4 sidecar; required by factorised arms")
+    stress_labels: StressLabelsData | None = Field(None, description="the A4′ sidecar; required by factorised arms")
     stress_labels_source: Literal["espeak_legacy"] | None = Field(
         None,
         description="TESTS AND GATES ONLY: factorised stress from espeak-ng's marks (no sidecar); refused on any "
@@ -220,7 +220,9 @@ class ModelConfig(_Strict):
     out_size: Annotated[int, Field(ge=4, multiple_of=4)] | None
     prior_loss: bool
     use_precomputed_durations: bool
-    n_stress: Literal[0, 3] = Field(description="3 (none/primary/secondary) only with stress_mode=factorised")
+    n_stress: Literal[0, 4] = Field(
+        description="4 (unstressed/primary/secondary/unknown, research/26 A15 b) only with stress_mode=factorised"
+    )
     encoder: EncoderConfig
     decoder: DecoderConfig
     cfm: CFMConfig
@@ -272,7 +274,7 @@ class MatchaRunConfig(_Strict):
         if (m.n_spks > 1) != (self.arm in SPEAKER_ARMS):
             need = "> 1" if self.arm in SPEAKER_ARMS else "= 1"
             raise ValueError(f"arm {self.arm} needs n_spks {need}, got {m.n_spks}")
-        if (m.n_stress == 3) != (d.stress_mode == "factorised"):
+        if (m.n_stress == 4) != (d.stress_mode == "factorised"):
             raise ValueError(f"model.n_stress={m.n_stress} doesn't match data.stress_mode={d.stress_mode}")
         wf = m.word_features
         if (wf.dim > 0) != (d.word_features is not None):
@@ -293,7 +295,7 @@ class MatchaRunConfig(_Strict):
         return self
 
     def _check_stress_labels(self) -> None:
-        """A4: factorised stress needs the labeller sidecar (or, in tests and gates only, the espeak_legacy
+        """A4 and A15: factorised stress needs the A4′ labeller sidecar (or, in tests and gates only, the espeak_legacy
         hatch); the other stress modes have no stress ids, so they refuse both."""
         d = self.data
         if d.stress_mode != "factorised":
@@ -326,7 +328,7 @@ class MatchaRunConfig(_Strict):
         """What shapes the trajectory besides the engine settings (hashed into the run identity).
         ``speaker_state`` (speaker arms): the speaker map and its sha256, so another map is another run. The
         initial weights are in the identity as the engine's ``init_from_sha256`` (the weights, not the path
-        spelling); ``export_steps`` don't shape the trajectory (an engine ops field). The A4 sidecar of an S2 run
+        spelling); ``export_steps`` don't shape the trajectory (an engine ops field). The A4′ sidecar of an S2 run
         enters as ``stress_labels_sha256`` (its content, not where it lies)."""
         data = self.data.model_dump(mode="json", by_alias=True)
         labels = data.pop("stress_labels", None)

@@ -107,7 +107,7 @@ def test_run_level_overrides_need_no_plus(tmp_path):
 
 
 # round2_s2 here: espeak-ng's stress through the tests-only hatch (untracked), so the export has no stress_labeller
-# (an A4 export's metadata is tested in tests/test_s2_labels.py)
+# (an A4′ export's metadata is tested in tests/test_s2_labels.py)
 LEGACY_S2 = {"round2_s2": ["+data.stress_labels_source=espeak_legacy", "engine.experiment=null"]}
 
 

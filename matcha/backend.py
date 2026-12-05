@@ -8,15 +8,16 @@
 - text: ``ro_tts_frontend.normalize`` -> ``RomanianPhonemizer`` -> ``encode(stress_mode, add_blank, blank_id=0)``,
   exactly the manifest phonemes (``ro_tts_data.manifest``) and ``TextMelDataset.get_datapoint`` that training
   used;
-- S2 stress (``factorised``): an export trained on A4 labels (research/26 A4; ``frontend.stress_labeller``) gets
-  its stress ids from the A4 labeller run on the item text (``ro_tts_frontend.s2_labels.encode_labelled``), as the
-  training data path took them from the sidecar; the tokens are ``encode``'s. New text has no sidecar row, so the
-  backend needs the labeller itself: ``MatchaBackend(stress_labeller=StressLabeller(RoLex, tagger[, phonemizer]))``
-  (the pattern of the word-feature source below), and ``load`` refuses such an export without one, or with one
-  whose header differs from the export's (labeller id, RoLEX sha256, tagger, espeak-ng version, ro_canon,
-  frontend). An export without ``stress_labeller`` (the tests' ``espeak_legacy`` hatch) keeps espeak-ng's marks
-  split off by ``split_stress`` and refuses a labeller. Such a hatch export (its config sets
-  ``data.stress_labels_source``) is refused unless the backend is built with
+- S2 stress (``factorised``): an export trained on A4′ labels (research/26 A4 and A15; ``frontend.stress_labeller``)
+  gets its stress ids (0-3, 3 unknown) from the A4′ labeller run on the item text
+  (``ro_tts_frontend.s2_labels.encode_labelled``), as the training data path took them from the sidecar; the tokens
+  are ``encode``'s. New text has no sidecar row, so the backend needs the labeller itself (RoLEX only, no tagger):
+  ``MatchaBackend(stress_labeller=StressLabeller(RoLex, phonemizer=RomanianPhonemizer()))`` (the pattern of the
+  word-feature source below), and ``load`` refuses such an export without one, with one whose header differs from
+  the export's (labeller id, rule, RoLEX sha256, espeak-ng version, a4p-words, ro_canon, frontend), or whose 4
+  stress ids don't fit the model's ``n_stress``. An export without ``stress_labeller`` (the tests'
+  ``espeak_legacy`` hatch) keeps espeak-ng's marks split off by ``split_stress`` and refuses a labeller. Such a
+  hatch export (its config sets ``data.stress_labels_source``) is refused unless the backend is built with
   ``MatchaBackend(allow_legacy_stress=True)``, for tests and gates only: no evaluation may score a model trained on
   espeak-ng's stress as an S2 model. Interface gap: ``ro_tts_infer``'s ``Export`` doesn't carry
   ``frontend.stress_labeller``, so ``load`` reads it from the export file itself (memory-mapped);
@@ -24,7 +25,8 @@
   ``ro_tts_frontend.oracle.stress_override_phonemes`` before ``encode``, which moves the target words' primary
   marks (``marks``: the ˈ tokens move; ``factorised``: the stress ids move) and refuses an item it can't place,
   and any override on a ``none`` export. Without an override the phonemes are passed through untouched. On an
-  A4-labelled export the target words keep the oracle's stress and every other word gets its label;
+  A4′-labelled export the target words keep the oracle's stress and every other word gets its label (an ambiguous
+  or OOV non-target word gets the unknown id);
 - per-item refusals: an item whose speaker the export lacks (a foreign or out-of-range ``speaker_id``, an
   unknown ``speaker`` code, a code that disagrees with ``speaker_id``, any speaker on a single-speaker export)
   or whose stress override the oracle refuses (``StressOverrideRefused``) raises
@@ -114,35 +116,38 @@ def export_stress_labeller(path: Path) -> dict | None:
 
 
 def check_stress_labeller(cfg: MatchaRunConfig, meta: dict | None, labeller: StressLabeller | None) -> bool:
-    """Whether the export is A4-labelled; refuses an export whose config and ``frontend.stress_labeller`` disagree,
-    a labelled export without a matching labeller, and a labeller for an export that has none."""
+    """Whether the export is A4′-labelled; refuses an export whose config and ``frontend.stress_labeller``
+    disagree, a labelled export without a matching labeller (or one whose stress ids don't fit ``model.n_stress``),
+    and a labeller for an export that has none."""
     want = cfg.data.stress_labels
     if (want is None) != (meta is None):
         raise ValueError("the export's frontend.stress_labeller and its config's data.stress_labels disagree")
     if meta is None:
         if labeller is not None:
-            raise ValueError("this export was not trained on A4 stress labels; don't pass a stress_labeller")
+            raise ValueError("this export was not trained on A4′ stress labels; don't pass a stress_labeller")
         return False
     if meta.get("sha256") != want.sha256:
         raise ValueError(f"stress_labeller sha256 {meta.get('sha256')!r} != the config's sidecar {want.sha256}")
     if labeller is None:
         raise ValueError(
-            "this export's stress ids come from the A4 labeller (research/26 A4; frontend.stress_labeller id "
-            f"{meta.get('id')!r}): construct MatchaBackend(stress_labeller=StressLabeller(<RoLEX>, <tagger>)) with "
-            "the RoLEX file and tagger it was trained with (interface gap: ro_tts_infer has no labeller source)"
+            "this export's stress ids come from the A4′ labeller (research/26 A4 and A15; frontend.stress_labeller id "
+            f"{meta.get('id')!r}): construct MatchaBackend(stress_labeller=StressLabeller(<RoLEX>, "
+            "phonemizer=RomanianPhonemizer())) with the RoLEX file it was trained with (interface gap: ro_tts_infer "
+            "has no labeller source)"
         )
     labeller.check_export(meta)
+    labeller.check_n_stress(cfg.model.n_stress)
     return True
 
 
 def check_legacy_stress(cfg: MatchaRunConfig, allow: bool) -> None:
     """Refuse an export trained through the ``espeak_legacy`` hatch (``data.stress_labels_source`` set: factorised
-    stress from espeak-ng's own marks, not the A4 labels) unless ``allow`` (tests and gates only)."""
+    stress from espeak-ng's own marks, not the A4′ labels) unless ``allow`` (tests and gates only)."""
     source = cfg.data.stress_labels_source
     if source is not None and not allow:
         raise ValueError(
             f"this export was trained through the tests-only data.stress_labels_source={source} hatch (espeak-ng's "
-            "stress, not the A4 labels): refused for evaluation; pass MatchaBackend(allow_legacy_stress=True) in "
+            "stress, not the A4′ labels): refused for evaluation; pass MatchaBackend(allow_legacy_stress=True) in "
             f"tests and gates only. {A4_RULE}"
         )
 
@@ -166,8 +171,8 @@ class MatchaBackend:
         *,
         allow_legacy_stress: bool = False,
     ) -> None:
-        """``word_features``: the per-item feature source an H3.1 export needs; ``stress_labeller``: the A4 labeller
-        an export trained on A4 stress labels needs (see the module docstring); ``allow_legacy_stress``: tests and
+        """``word_features``: the per-item feature source an H3.1 export needs; ``stress_labeller``: the A4′ labeller
+        an export trained on A4′ stress labels needs (see the module docstring); ``allow_legacy_stress``: tests and
         gates only, accept an export trained through the ``espeak_legacy`` hatch (``data.stress_labels_source``),
         which ``load`` refuses otherwise."""
         self.word_features = word_features
@@ -236,7 +241,7 @@ class MatchaBackend:
         mode = self.export.stress_mode
         phonemes = stress_override_phonemes(text, phonemes, stress_override, mode, phonemize=self._phonemizer)
         add_blank = self.cfg.data.add_blank
-        if self._labelled:  # S2 on A4 labels: the labeller's stress, the oracle's on override targets
+        if self._labelled:  # S2 on A4′ labels: the labeller's stress, the oracle's on override targets
             labels = self.stress_labeller.labels(text)
             enc = encode_labelled(text, phonemes, labels, targets=stress_override, add_blank=add_blank, blank_id=0)
         else:

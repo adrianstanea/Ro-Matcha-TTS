@@ -362,7 +362,7 @@ class TextEncoder(nn.Module):
         self.emb = torch.nn.Embedding(n_vocab, self.n_channels)
         torch.nn.init.normal_(self.emb.weight, 0.0, self.n_channels**-0.5)
 
-        # Round 2 (S2): factorised lexical stress (0 none, 1 primary, 2 secondary), added to the
+        # Round 2 (S2): factorised lexical stress (0 none, 1 primary, 2 secondary, 3 unknown), added to the
         # phoneme embedding. Zero-initialised, so with n_stress > 0 the model starts identical to
         # the baseline; n_stress = 0 (Round 1) creates no parameters at all.
         self.stress_emb = None

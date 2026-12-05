@@ -57,7 +57,7 @@ class TextMelDataModule(LightningDataModule):
         (``matcha.engine_config.WordFeaturesData``); its ``train_shard``/``valid_shard`` are read by utterance id
         and must carry its ``cache_key``. None (every other arm) changes nothing.
 
-        ``stress_labels`` (S2, research/26 A4; manifests only): the validated ``data.stress_labels`` block
+        ``stress_labels`` (S2, research/26 A4 and A15; manifests only): the validated ``data.stress_labels`` block
         (``matcha.engine_config.StressLabelsData``, ``{sidecar, sha256}``). The sidecar is read once in ``setup``
         (its sha256 checked) and both datasets take their factorised stress ids from its word labels; every manifest
         utterance must be in it. ``stress_labels_source`` (``espeak_legacy``, tests and gates only) keeps espeak-ng's
@@ -204,8 +204,9 @@ class TextMelDataset(torch.utils.data.Dataset):
         word_store=None,
         stress_labels=None,
     ):
-        # S2 (research/26 A4): `stress_labels` (ro_tts_frontend.s2_labels.StressLabelStore) gives each manifest row's
-        # factorised stress ids from its A4 word labels (tokens unchanged); every row must be in it. None: espeak-ng's.
+        # S2 (research/26 A4 and A15): `stress_labels` (ro_tts_frontend.s2_labels.StressLabelStore) gives each
+        # manifest row's factorised stress ids (0-3, 3 unknown) from its A4′ word labels (tokens unchanged); every row
+        # must be in it. None: espeak-ng's.
         # H3.1 B1: `word_store` (matcha.data.word_features.WordFeatureStore) gives each manifest row's contextual
         # word features and per-token word index by the row's `id`; None (every other arm) changes nothing.
         if word_store is not None and not str(filelist_path).endswith(".jsonl"):
@@ -232,7 +233,7 @@ class TextMelDataset(torch.utils.data.Dataset):
             self.stress_mode = None
         if stress_labels is not None:
             if not self.manifest or self.stress_mode != "factorised":
-                raise ValueError("A4 stress labels need a .jsonl manifest and stress_mode factorised")
+                raise ValueError("A4′ stress labels need a .jsonl manifest and stress_mode factorised")
             stress_labels.check_manifest(self.filepaths_and_text)  # a missing utterance raises here
         self.stress_labels = stress_labels
         self.n_spks = n_spks

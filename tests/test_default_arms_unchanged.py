@@ -15,6 +15,11 @@ stress-id embedding table", so round2_s2 now builds the 16-row speaker embedding
 table. Its fingerprint changes by design; it was re-captured from this code in the bogdan/ro-tts-matcha image.
 The round1 and round1_marks values are unchanged; round1_spk (built with a 16-speaker map) is pinned here too,
 with the value computed at the previous pin (Ro-Matcha-TTS d1f4b5b), where round2_s2 was single-speaker.
+
+round2_s2 RE-CAPTURED again (research/26 A15 b, contract/a4prime): the stress table has 4 rows (0 unstressed,
+1 primary, 2 secondary, 3 unknown), so round2_s2's fingerprint changes by design (the zero-initialised table still
+draws its default normal init first, so later parameters move too). Re-captured from this code in
+bogdan/ro-tts-matcha:latest (ee1707dac48a) on staria, CPU; round1, round1_marks and round1_spk are unchanged.
 """
 
 import hashlib
@@ -33,8 +38,8 @@ ARMS = ("round1", "round1_marks", "round2_s2", "round1_spk")
 EXPECTED = {  # computed from the pre-change code (see the module docstring)
     "round1": "4de043b6cb9d0aaa05ac152414d4fe021972fa9e63cf63addb2c76ffc943fdc5",
     "round1_marks": "4de043b6cb9d0aaa05ac152414d4fe021972fa9e63cf63addb2c76ffc943fdc5",
-    # re-captured (see the docstring); f4b68aed... while S2 was single-speaker
-    "round2_s2": "df99ded11db297b5620d624e82a7f144b40f2c8e97cfe483d486eaaf46d7df28",
+    # re-captured for A15 (4 stress rows); df99ded1... with 3 rows, f4b68aed... while S2 was single-speaker
+    "round2_s2": "d1d0078be191f54c8a90d586eba68f15ab6254fe08454da4c4163fd274e3c56e",
     # the same value as tests/test_h31_unchanged.py, also at d1f4b5b
     "round1_spk": "521ef5c3aa5937aa2b9e75f54cc64cb53840977275d0895362bf87565efedcd8",
 }
@@ -49,8 +54,8 @@ def fingerprint(model: torch.nn.Module) -> str:
     return h.hexdigest()
 
 
-# A4 (research/26): round2_s2 must name its stress-label sidecar. The model is built without reading it, so any
-# sidecar config gives the same initial weights (the expected values are unchanged).
+# A4 and A15 (research/26): round2_s2 must name its A4′ stress-label sidecar. The model is built without reading
+# it, so any sidecar config gives the same initial weights.
 S2_LABELS = {"round2_s2": ["data.stress_labels={sidecar:'/store/stress/labels.jsonl',sha256:'" + "0" * 64 + "'}"]}
 
 

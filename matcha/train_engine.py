@@ -12,8 +12,9 @@ resolved, pinned into the run dir and loaded by the engine before compile and th
 same keys as Grad-TTS's: ``seed``, ``adapt``, ``engine.run_dir``, ``engine.run_uid``, ``engine.max_steps``,
 ``engine.max_gpu_hours``, ``engine.export_steps``, ``engine.init_from``, ``engine.init_from_sha256``.
 ``matcha/train.py`` (Lightning) is legacy, kept as the porting-gate reference.
-S2 (round2_s2, research/26 A4): ``data.stress_labels={sidecar:'<path>',sha256:'<hex>'}`` names the A4 labeller
-sidecar; the datamodule reads it once (sha256 checked) and both datasets take their stress ids from its labels.
+S2 (round2_s2, research/26 A4 and A15): ``data.stress_labels={sidecar:'<path>',sha256:'<hex>'}`` names the A4′
+labeller sidecar; the datamodule reads it once (sha256 checked) and both datasets take their stress ids (0-3, 3
+unknown) from its labels; the adapter checks its 4 ids against ``model.n_stress``.
 """
 
 from __future__ import annotations
@@ -101,7 +102,7 @@ def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = Matcha
         val_dataset=datamodule.validset,
         collate_fn=collate,
         speakers=speakers,
-        stress_labels=datamodule.trainset.stress_labels,  # S2: the A4 sidecar the datamodule loaded (or None)
+        stress_labels=datamodule.trainset.stress_labels,  # S2: the A4′ sidecar the datamodule loaded (or None)
     )
     speaker_state = speakers.state() if speakers else None
     identity = run_identity(cfg.identity_config(speaker_state), str(ROOT), cfg.data.train_filelist_path)

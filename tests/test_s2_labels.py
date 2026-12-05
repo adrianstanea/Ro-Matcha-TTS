@@ -1,4 +1,6 @@
-"""S2 trains on A4 stress labels (research/26 amendment A4, ADR 0021 item 5), not on espeak-ng's own marks.
+"""S2 trains on A4′ stress labels (research/26 amendments A4 and A15, ADR 0021 item 5 and its addendum), not on
+espeak-ng's own marks. Since A15 the labeller has no tagger and the stress ids are 0 unstressed, 1 primary,
+2 secondary, 3 unknown (``model.n_stress`` 4).
 
 CRITERIA (fixed before the label path was written):
 
@@ -11,6 +13,9 @@ CRITERIA (fixed before the label path was written):
   path's, byte for byte, and the stress ids are the labels' projection (``project_stress``) and differ from
   espeak-ng's somewhere, in the training and the validation set; an utterance missing from the sidecar raises at
   setup; no RNG draw.
+- A15 (added with contract/a4prime): a sidecar whose words RoLEX can't stress (OOV) gives the unknown id 3, and
+  the round2_s2 model trains on it (finite losses, a gradient on the unknown row); an adapter whose model has
+  another number of stress rows than the sidecar's 4 ids is refused.
 - Identity: ``stress_labels_sha256`` (the sidecar's sha256) is in the hashed identity config, the sidecar path
   is not (a moved sidecar is the same run), and another sidecar is another run.
 - Export: ``frontend.stress_labeller = {id, sha256, header}`` from the loaded sidecar; refused without it.
@@ -22,7 +27,7 @@ CRITERIA (fixed before the label path was written):
   with its own sidecar, and a hatch base adapted through the hatch, are accepted.
 
 The tests run anywhere the fork's tests run: synthetic manifest rows with hand-written espeak-style phonemes,
-tiny wav files, a synthetic RoLEX and tagger (``ro_tts_frontend.testing``). The real-row end-to-end checks
+tiny wav files, a synthetic RoLEX (``ro_tts_frontend.testing``; no tagger since A15). The real-row end-to-end checks
 (engine run, export, backend) are in tests/test_backend.py and tests/test_engine_resume.py.
 """
 
@@ -47,7 +52,7 @@ from ro_tts_data.speakers import SpeakerMap  # noqa: E402
 from ro_tts_frontend import encode  # noqa: E402
 from ro_tts_frontend.s2_labels import StressLabelsError, StressLabelStore  # noqa: E402
 from ro_tts_frontend.stress_labels import LABELLER_ID, label_stress, project_stress  # noqa: E402
-from ro_tts_frontend.testing import WordTagger, first_vowel_rolex, write_test_sidecar  # noqa: E402
+from ro_tts_frontend.testing import first_vowel_rolex, write_test_sidecar  # noqa: E402
 
 SHA = "ab" * 32
 LABELS = f"data.stress_labels={{sidecar:'/store/stress/labels.jsonl',sha256:'{SHA}'}}"
@@ -204,11 +209,53 @@ def test_datasets_tokens_are_espeaks_and_stress_follows_the_labels(s2_data):
             item, base = ds[i], espeak[i]
             assert torch.equal(item["x"], base["x"]) and torch.equal(item["y"], base["y"])
             assert item["x"].tolist() == encode(row["phonemes"], row["text"], blank_id=0).tokens
-            labels = label_stress(by_id[row["id"]]["text"], lexicon=s2_data["lex"], tagger=WordTagger())
+            labels = label_stress(by_id[row["id"]]["text"], lexicon=s2_data["lex"])
             assert item["stress"].tolist() == project_stress(row["phonemes"], labels, row["text"]).stress
             moved += not torch.equal(item["stress"], base["stress"])
         assert moved  # the labels are not espeak-ng's stress
     assert torch.equal(rng, torch.get_rng_state())
+
+
+@pytest.fixture
+def unknown_labels(s2_data, tmp_path):
+    """A sidecar whose RoLEX covers only u1's words: u2 and u3 are OOV, so their vowels get the unknown id 3."""
+    lex = first_vowel_rolex([s2_data["rows"][0]["text"]], tmp_path / "partial-rolex.txt")
+    sidecar = tmp_path / "unknown.jsonl"
+    sha = write_test_sidecar(s2_data["rows"], sidecar, lex)
+    return f"data.stress_labels={{sidecar:'{sidecar}',sha256:'{sha}'}}"
+
+
+def test_unknown_stress_id_trains(s2_data, unknown_labels):
+    """A15 b: id 3 (unknown) reaches the 4-row stress embedding without an error and gets a gradient."""
+    from matcha.data.text_mel_datamodule import TextMelBatchCollate
+
+    cfg = _cfg(s2_data, unknown_labels, "model.decoder.num_mid_blocks=1")
+    assert cfg.model.n_stress == 4
+    dm = build_datamodule(cfg, DATA_MAP)
+    batch = TextMelBatchCollate(cfg.data.n_spks)([dm.trainset[i] for i in range(len(dm.trainset))])
+    assert int(batch["stress"].max()) == 3 and int((batch["stress"] == 3).sum()) >= 4
+    adapter = MatchaAdapter(cfg, speakers=DATA_MAP, stress_labels=dm.trainset.stress_labels)
+    torch.manual_seed(0)
+    model = adapter.build_model()
+    assert model.encoder.stress_emb.weight.shape[0] == 4
+    torch.manual_seed(1)
+    loss, logs = adapter.training_step(model, batch)
+    assert torch.isfinite(loss) and all(torch.isfinite(v) for v in logs.values())
+    loss.backward()
+    grad = model.encoder.stress_emb.weight.grad
+    assert grad is not None and grad[3].abs().sum() > 0
+
+
+def test_a_stress_table_of_another_size_is_refused(s2_data):
+    """The config pins round2_s2 to n_stress 4 (Literal[0, 4]); the adapter's sidecar check is the second line of
+    defence (a config built around the validator, as a 3-row model from before A15 would be)."""
+    cfg = _cfg(s2_data, s2_data["labels"])
+    store = build_datamodule(cfg, DATA_MAP).trainset.stress_labels
+    old = cfg.model_copy(update={"model": cfg.model.model_copy(update={"n_stress": 3})})
+    with pytest.raises(StressLabelsError, match="4 stress ids.*has 3 rows"):
+        MatchaAdapter(old, speakers=BASE_MAP, stress_labels=store)
+    with pytest.raises(ValidationError, match="n_stress"):
+        _cfg(s2_data, s2_data["labels"], "model.n_stress=3")
 
 
 def test_datamodule_refuses_another_sidecar_hash(s2_data):
@@ -294,7 +341,7 @@ def bases(s2_data, tmp_path):
 
 
 def _labelled(bases, loaded=True):
-    """An S2 adaptation on A4 labels (the base's map plus bas), with the loaded sidecar unless ``loaded=False``."""
+    """An S2 adaptation on A4′ labels (the base's map plus bas), with the loaded sidecar unless ``loaded=False``."""
     return MatchaAdapter(bases["labelled_cfg"], speakers=ADAPT_MAP, stress_labels=bases["store"] if loaded else None)
 
 

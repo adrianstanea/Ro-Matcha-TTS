@@ -9,8 +9,9 @@ and in the final weights, optimizer and GradScaler state.
 Device and compile come from the environment, so the same file is the GPU gate:
 ``MATCHA_TEST_DEVICE=cuda`` (fp16 AMP + GradScaler, deterministic) and ``MATCHA_TEST_COMPILE=1``.
 
-The S2 arm trains on A4 labels (research/26 A4): a synthetic sidecar (``ro_tts_frontend.testing``) labels the 10
-utterances, and every round2_s2 run names it.
+The S2 arm trains on A4′ labels (research/26 A4 and A15): a synthetic sidecar (``ro_tts_frontend.testing``) labels
+the 10 utterances, and every round2_s2 run names it. Its RoLEX covers only the words of the first 5, so the others'
+new words are OOV and train on the unknown stress id 3 (the 4-row stress table's last row moves from zero).
 
 S2 is R1-spk plus stress ids (research/26 §3.1; changed with contract/exit-codes, these runs were single-speaker
 before): the 10 utterances hold 3 speakers, so every round2_s2 run sets ``data.n_spks=3``. An S2 adaptation from the
@@ -55,7 +56,11 @@ def manifest(tmp_path_factory):
     from ro_tts_frontend.testing import first_vowel_rolex, write_test_sidecar
 
     parsed = [json.loads(r) for r in rows + adapt]
-    write_test_sidecar(parsed, d / "stress_labels.jsonl", first_vowel_rolex([r["text"] for r in parsed], d / "rolex"))
+    # RoLEX of the first 5 rows only: words new in the others are OOV -> stress id 3 (A15 b) in the runs below
+    write_test_sidecar(parsed, d / "stress_labels.jsonl", first_vowel_rolex([r["text"] for r in parsed[:5]], d / "rolex"))
+    from ro_tts_frontend.stress_labels import read_stress_sidecar
+
+    assert any(w.reason == "oov" for r in read_stress_sidecar(d / "stress_labels.jsonl")[1] for w in r.words)
     return d / "train.jsonl"
 
 
@@ -140,6 +145,8 @@ def test_aa_controls_match_bitwise(controls):
     fa, fb = _final(a), _final(b)
     assert all(_same(fa[k], fb[k]) for k in TRAINING_STATE)
     assert _status(a) == "finished"
+    (table,) = [v for k, v in fa["model"].items() if k.endswith("stress_emb.weight")]  # zero-init, 4 rows (A15 b)
+    assert table.shape[0] == 4 and table[3].abs().sum() > 0  # the unknown id was trained on, without an error
     if DEVICE == "cuda":  # A1 for the fp16 path: the GradScaler state is part of the checkpoint
         assert fa["scaler"] is not None and fa["scaler"]["scale"] == rows[-1]["amp_scale"]
     else:
@@ -187,7 +194,7 @@ def test_mlflow_one_run_across_resume(manifest, tmp_path, monkeypatch):
     assert run.data.tags["arm"] == "round2_s2" and run.data.tags["trainer"] == "ro_tts_train.engine"
     assert run.data.tags["tags"] == "swara1,round2,s2,spk"  # S2 is a speaker arm (research/26 §3.1)
     assert run.data.params["data.n_spks"] == str(N_SPK) and run.data.params["model.n_spks"] == str(N_SPK)
-    assert run.data.params["model.n_stress"] == "3" and run.data.params["engine.clip_groups."] == "5.0"
+    assert run.data.params["model.n_stress"] == "4" and run.data.params["engine.clip_groups."] == "5.0"
     assert client.get_experiment(run.info.experiment_id).name == "round2-matcha"
     assert [m.step for m in client.get_metric_history(run_id, "train/loss")] == list(range(1, STEPS + 1))
     assert len(client.search_runs([run.info.experiment_id])) == 1
@@ -221,7 +228,7 @@ def test_adaptation_starts_from_base_weights(manifest, tmp_path):
 
 
 def test_s2_adaptation_from_an_s2_base_uses_the_mean_row(manifest, controls, tmp_path):
-    """research/26 §3.1: an S2 adaptation is an R1-spk adaptation (the base's map, the mean row) on A4 labels."""
+    """research/26 §3.1: an S2 adaptation is an R1-spk adaptation (the base's map, the mean row) on A4′ labels."""
     from hydra import compose, initialize_config_dir
     from matcha.adapter import MatchaAdapter
     from matcha.train_engine import base_state, build_datamodule, load_config, speaker_map
