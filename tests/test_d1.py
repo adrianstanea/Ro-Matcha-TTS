@@ -78,6 +78,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from hydra.errors import InstantiationException
 from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -681,8 +682,9 @@ def test_d1_refuses_more_than_one_process(arm, monkeypatch):
     if arm == "round1_spk":
         assert build_arm(arm)[1].dur_fm is None
         return
-    with pytest.raises(RuntimeError, match="one process"):
+    with pytest.raises(InstantiationException, match="one process") as refused:
         build_arm(arm, *S5_EXTRA.get(arm, []))
+    assert isinstance(refused.value.__cause__, RuntimeError)
     monkeypatch.setenv("WORLD_SIZE", "1")
     assert build_arm(arm, *S5_EXTRA.get(arm, []))[1].dur_fm is not None
 
@@ -694,8 +696,9 @@ def test_model_without_the_adapters_seed_is_refused():
 
     model_cfg = arm_cfg("round3_d1").model.model_dump(by_alias=True) | {"n_spks": 16}
     assert "seed" not in model_cfg["duration_predictor"]
-    with pytest.raises(ValueError, match="d1_init_seed"):
+    with pytest.raises(InstantiationException, match="d1_init_seed") as refused:
         hydra.utils.instantiate(model_cfg)
+    assert isinstance(refused.value.__cause__, ValueError)
 
 
 # === Training path =================================================================================================
