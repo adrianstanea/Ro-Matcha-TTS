@@ -383,15 +383,14 @@ def _synth(model, b, *, seed_item="d1c-item", dur_item=None, record=None):
     if record is not None and model.dur_fm is not None:
         hook = model.dur_fm.register_forward_hook(lambda m, args, out: record.append(out.clone()))
     extra = {k: b[k] for k in ("stress",) if k in b}
-    durs = {}
+    dur_generator = None
     if model.dur_fm is not None:
-        durs["dur_generator"] = torch.Generator().manual_seed(
-            item_seed(SAMPLING_SEED, dur_item or f"{seed_item}#d1-dur")
-        )
+        dur_generator = torch.Generator().manual_seed(item_seed(SAMPLING_SEED, dur_item or f"{seed_item}#d1-dur"))
     try:
         out = model.synthesise(
             b["x"], b["x_lengths"], n_timesteps=3, temperature=0.667, spks=b["spks"],
-            generator=torch.Generator().manual_seed(item_seed(SAMPLING_SEED, seed_item)), **extra, **durs,
+            generator=torch.Generator().manual_seed(item_seed(SAMPLING_SEED, seed_item)), dur_generator=dur_generator,
+            **extra,
         )  # fmt: skip
     finally:
         if hook is not None:
@@ -613,7 +612,8 @@ def _dump(c) -> dict:
 
 @pytest.mark.parametrize(("d1_arm", "base_arm"), D1_ARMS)
 def test_config_d1_arm_is_its_base_plus_the_block(d1_arm, base_arm):
-    a, b = _dump(arm_cfg(d1_arm, *S5_EXTRA.get(d1_arm, []))), _dump(arm_cfg(base_arm))
+    c = arm_cfg(d1_arm, *S5_EXTRA.get(d1_arm, []))
+    a, b = _dump(c), _dump(arm_cfg(base_arm))
     block = a["model"].pop("duration_predictor")
     assert block == {
         "name": "flow_matching", "filter_channels": 256, "kernel_size": 3, "p_dropout": 0.1, "sigma_min": 1e-4,
@@ -627,7 +627,6 @@ def test_config_d1_arm_is_its_base_plus_the_block(d1_arm, base_arm):
         "experiment",
         "run_name",
     }
-    c = arm_cfg(d1_arm, *S5_EXTRA.get(d1_arm, []))
     assert c.identity_config()["model"]["duration_predictor"] == block
 
 
@@ -677,16 +676,20 @@ def test_head_constructor_refusals():
 @pytest.mark.parametrize("arm", ["round3_d1", "round3_d1_s5", "round1_spk"])
 def test_d1_refuses_more_than_one_process(arm, monkeypatch):
     """THESIS condition 1c: D1 trains in one process (proj_w gets no gradient, which DDP rejects). A world size above 1
-    (torchrun / accelerate launch set WORLD_SIZE) refuses the D1 build; every other arm builds as before."""
+    (torchrun / accelerate launch set WORLD_SIZE) refuses a D1 run in build_engine, before any data is read; every
+    other arm passes the check, and a D1 model still builds (inference is not refused)."""
+    from matcha.train_engine import build_engine, refuse_multi_process
+
     monkeypatch.setenv("WORLD_SIZE", "2")
+    c = arm_cfg(arm, *S5_EXTRA.get(arm, []))
     if arm == "round1_spk":
-        assert build_arm(arm)[1].dur_fm is None
+        refuse_multi_process(c)
         return
-    with pytest.raises(InstantiationException, match="one process") as refused:
-        build_arm(arm, *S5_EXTRA.get(arm, []))
-    assert isinstance(refused.value.__cause__, RuntimeError)
-    monkeypatch.setenv("WORLD_SIZE", "1")
+    with pytest.raises(RuntimeError, match="one process"):
+        build_engine(c)
     assert build_arm(arm, *S5_EXTRA.get(arm, []))[1].dur_fm is not None
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    refuse_multi_process(c)
 
 
 def test_model_without_the_adapters_seed_is_refused():

@@ -84,11 +84,26 @@ def build_datamodule(cfg: MatchaRunConfig, speakers: SpeakerMap | None):
     return datamodule
 
 
+def refuse_multi_process(cfg: MatchaRunConfig) -> None:
+    """D1 (THESIS sign-off condition 1c, D1 brief §3.2): a D1 arm trains in one process. ``proj_w`` stays built and
+    gets no gradient, which DDP would reject (or need ``find_unused_parameters``, which nobody chose): stop instead, so
+    that THESIS is asked first. ``WORLD_SIZE`` is what ``torchrun`` and ``accelerate launch`` set. Training only:
+    loading a D1 export for inference is not refused."""
+    if cfg.model.duration_predictor is None:
+        return
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        world = max(world, torch.distributed.get_world_size())
+    if world > 1:
+        raise RuntimeError(f"D1 trains in one process (D1 brief §3.2, THESIS condition 1c); world size is {world}")
+
+
 def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = MatchaAdapter):
     """Data, adapter, identity and the engine (which builds the model: create it before any CUDA work)."""
     from matcha.data.text_mel_datamodule import TextMelBatchCollate  # pylint: disable=import-outside-toplevel
     from ro_tts_train import Engine, run_identity  # pylint: disable=import-outside-toplevel
 
+    refuse_multi_process(cfg)  # first: before any data is read
     if cfg.compile:
         import torch._inductor.config as inductor_config  # pylint: disable=import-outside-toplevel
 

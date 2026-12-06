@@ -298,12 +298,12 @@ class MatchaBackend:
             wf, wi = stack_word_features([(feats, idx)], len(tokens))
             words = {"word_feats": wf.to(self.device), "word_idx": wi.to(self.device)}
         generator = torch.Generator().manual_seed(item_seed(sampling.seed, item.item_id))
-        durs = {}
+        dur_generator = None
         if self.cfg.model.duration_predictor is not None:  # D1: the duration head's own stream, salted item id
-            durs = {"dur_generator": torch.Generator().manual_seed(item_seed(sampling.seed, f"{item.item_id}#d1-dur"))}
+            dur_generator = torch.Generator().manual_seed(item_seed(sampling.seed, f"{item.item_id}#d1-dur"))
         out = self.model.synthesise(
             x, x_lengths, n_timesteps=sampling.nfe, temperature=sampling.temperature, spks=spks, length_scale=1.0,
-            stress=s, generator=generator, **words, **durs,
+            stress=s, generator=generator, dur_generator=dur_generator, **words,
         )  # fmt: skip
         mel = out["decoder_outputs"][0] * self._std + self._mean  # undo mean_std: a contract log-mel
         mel = np.ascontiguousarray(mel.to("cpu", torch.float32).numpy())

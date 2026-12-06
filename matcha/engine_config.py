@@ -231,7 +231,7 @@ def _odd(value: int) -> int:
     return value
 
 
-def _even(value: int) -> int:
+def _time_embedding_width(value: int) -> int:
     if value % 2 != 0 or value < 4:  # SinusoidalPosEmb divides by filter_channels // 2 - 1
         raise ValueError(f"filter_channels must be even and >= 4 (the sinusoidal time embedding), got {value}")
     return value
@@ -246,7 +246,7 @@ class DurationFMModel(_Strict):
     paper's 10 / 0.667 (THESIS's, research/35 §4)."""
 
     name: Literal["flow_matching"]
-    filter_channels: Annotated[int, Field(ge=1, strict=True), AfterValidator(_even)]
+    filter_channels: Annotated[int, Field(strict=True), AfterValidator(_time_embedding_width)]
     kernel_size: Annotated[int, Field(ge=1, strict=True), AfterValidator(_odd)]
     p_dropout: Annotated[float, Field(ge=0, lt=1)]
     sigma_min: Annotated[float, Field(gt=0, lt=1)]

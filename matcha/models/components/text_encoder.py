@@ -538,13 +538,10 @@ class TextEncoder(nn.Module):
         x_dp = torch.detach(x)
         if c is not None:
             x_dp = (x_dp + torch.matmul(self.word_proj_dp, c)) * x_mask  # sg(h') + P_d c: P_d gets dur_loss only
+        # S5: the stress embedding joins the detached DP input, so it gets the duration loss only
+        emb = None if self.dp_stress_emb is None else torch.transpose(self.dp_stress_emb(dp_stress), 1, -1)
         if return_dp_input:  # D1: the head's condition, exactly what proj_w would have seen; proj_w isn't called
-            if self.dp_stress_emb is not None:
-                x_dp = torch.cat([x_dp, torch.transpose(self.dp_stress_emb(dp_stress), 1, -1)], dim=1)
-            return mu, x_dp, x_mask
-        if self.dp_stress_emb is None:
-            logw = self.proj_w(x_dp, x_mask)
-        else:  # S5: the stress embedding joins the detached DP input, so it gets the duration loss only
-            logw = self.proj_w(x_dp, x_mask, torch.transpose(self.dp_stress_emb(dp_stress), 1, -1))
+            return mu, x_dp if emb is None else torch.cat([x_dp, emb], dim=1), x_mask
+        logw = self.proj_w(x_dp, x_mask) if emb is None else self.proj_w(x_dp, x_mask, emb)
 
         return mu, logw, x_mask

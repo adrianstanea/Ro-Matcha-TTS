@@ -55,18 +55,22 @@ DP_STRESS_SEED_SALT = "ro-tts/s5/dp_stress"
 D1_INIT_SEED_SALT = "ro-tts/d1/dur_fm"
 
 
+def _derived_seed(salt: str, seed: int) -> int:
+    """The first 8 bytes of sha256("<salt>/<seed>"), big-endian, as a 63-bit integer."""
+    digest = hashlib.sha256(f"{salt}/{seed}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") >> 1
+
+
 def dp_stress_seed(seed: int) -> int:
     """S5: the seed of the duration-predictor stress embedding, derived from the run seed (the same rule in both
     forks): the first 8 bytes of sha256("ro-tts/s5/dp_stress/<seed>"), big-endian, as a 63-bit integer."""
-    digest = hashlib.sha256(f"{DP_STRESS_SEED_SALT}/{seed}".encode()).digest()
-    return int.from_bytes(digest[:8], "big") >> 1
+    return _derived_seed(DP_STRESS_SEED_SALT, seed)
 
 
 def d1_init_seed(seed: int) -> int:
     """D1: the init seed of the OT-CFM duration head, derived from the run seed: the first 8 bytes of
     sha256("ro-tts/d1/dur_fm/<seed>"), big-endian, as a 63-bit integer (``dp_stress_seed``'s rule, another salt)."""
-    digest = hashlib.sha256(f"{D1_INIT_SEED_SALT}/{seed}".encode()).digest()
-    return int.from_bytes(digest[:8], "big") >> 1
+    return _derived_seed(D1_INIT_SEED_SALT, seed)
 
 
 def check_base(cfg: MatchaRunConfig, state: dict) -> SpeakerMap | None:
