@@ -20,6 +20,10 @@ S5 (``model.dp_stress``, research/35 §2): the model gets ``dp_stress = {n, dim,
 stress embedding is drawn from that derived seed without touching the global RNG, so every other weight is
 R1-spk's. The data path, the export metadata and the adaptation checks are S2's (the A4′ sidecar, 4 ids).
 
+D1 (``model.duration_predictor``, research/35 §4): the model gets ``duration_predictor = {..., seed:
+d1_init_seed(seed)}``; the OT-CFM duration head's default inits are drawn from that derived seed inside ``fork_rng``,
+so every other weight is R1-spk's (D1+S5: S5's).
+
 Validation is losses only (no synthesis). The engine owns the rest of the M0-M1 contract (Part C of
 docs/collab/contract/M0-M1-engine-brief.md in the dissertation repo):
 
@@ -48,12 +52,20 @@ from ro_tts_train.init_from import weights_of
 
 FRONTEND_NAME = "ro_tts_frontend"
 DP_STRESS_SEED_SALT = "ro-tts/s5/dp_stress"
+D1_INIT_SEED_SALT = "ro-tts/d1/dur_fm"
 
 
 def dp_stress_seed(seed: int) -> int:
     """S5: the seed of the duration-predictor stress embedding, derived from the run seed (the same rule in both
     forks): the first 8 bytes of sha256("ro-tts/s5/dp_stress/<seed>"), big-endian, as a 63-bit integer."""
     digest = hashlib.sha256(f"{DP_STRESS_SEED_SALT}/{seed}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") >> 1
+
+
+def d1_init_seed(seed: int) -> int:
+    """D1: the init seed of the OT-CFM duration head, derived from the run seed: the first 8 bytes of
+    sha256("ro-tts/d1/dur_fm/<seed>"), big-endian, as a 63-bit integer (``dp_stress_seed``'s rule, another salt)."""
+    digest = hashlib.sha256(f"{D1_INIT_SEED_SALT}/{seed}".encode()).digest()
     return int.from_bytes(digest[:8], "big") >> 1
 
 
@@ -110,6 +122,8 @@ class MatchaAdapter(TrainAdapter):
             model_cfg["n_spks"] = self.speakers.n_rows
         if self.cfg.model.dp_stress is not None:  # S5: the embedding's seed, derived from the run seed
             model_cfg["dp_stress"] = model_cfg["dp_stress"] | {"seed": dp_stress_seed(self.cfg.seed)}
+        if self.cfg.model.duration_predictor is not None:  # D1: the head's init seed, derived from the run seed
+            model_cfg["duration_predictor"] = model_cfg["duration_predictor"] | {"seed": d1_init_seed(self.cfg.seed)}
         return hydra.utils.instantiate(model_cfg)
 
     def check_init(self, state: dict) -> None:

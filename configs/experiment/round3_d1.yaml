@@ -1,0 +1,28 @@
+# @package _global_
+# D1 (research/35 §4; docs/collab/contract/D1-brief.md, signed by THESIS 2026-12-06): R1-spk (experiment=round1_spk,
+# unchanged) with the OT-CFM stochastic duration predictor of Mehta et al., Interspeech 2024 (arXiv:2406.05401), ported
+# from shivammehta25/Matcha-TTS stoc_dur 4c35836 (matcha.models.components.duration_predictors). One variable: the
+# duration predictor. Its loss (CFM on the MAS log-durations, conditioned on the encoder's detached duration-predictor
+# input, speaker channels included) replaces proj_w's MSE with weight 1; at synthesis it samples the durations with
+# 10 fixed Euler steps at temperature 0.667 (the paper's settings, pinned) from its own per-item generator. proj_w
+# stays built and unused, and the head's inits come from d1_init_seed(seed) inside fork_rng, so every other weight
+# starts as R1-spk's at the same seed (gate D0b).
+#   python -m matcha.train_engine experiment=round3_d1 seed=<s>
+defaults:
+  - round1_spk
+  - _self_
+
+arm: round3_d1
+round: round3
+tags: ["swara1", "round3", "d1", "spk"]
+run_name: round3-d1
+model:
+  duration_predictor:
+    name: flow_matching # the only allowed value
+    filter_channels: 256 # = the encoder's filter_channels_dp (configs/model/encoder/default.yaml)
+    kernel_size: 3
+    p_dropout: ${model.encoder.encoder_params.p_dropout}
+    sigma_min: 1.0e-4
+    n_timesteps: 10 # inference NFE, pinned (research/35 §4)
+    temperature: 0.667 # inference temperature, pinned (research/35 §4)
+    # no seed key: the adapter adds seed = d1_init_seed(run seed), as S5 does for dp_stress

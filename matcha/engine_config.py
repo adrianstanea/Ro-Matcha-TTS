@@ -26,10 +26,13 @@ Shard = Annotated[str, Field(pattern=r"\.safetensors$", description="word-featur
 COMPILE_TARGETS = ("encoder", "decoder.estimator")
 # Arms that condition on speaker ids (n_spks > 1): R1-spk, ADR 0019 D2, research/collab/orch-a/10; h31_b1 = R1-spk +
 # word features (research/26 A7); round2_s2 = R1-spk + factorised stress ids (research/26 §3.1, H2.1's treatment);
-# round2_s5 = R1-spk + stress ids into the duration predictor only (research/35 §2).
-SPEAKER_ARMS = frozenset({"round1_spk", "h31_b1", "round2_s2", "round2_s5"})
+# round2_s5 = R1-spk + stress ids into the duration predictor only (research/35 §2); round3_d1 = R1-spk + the OT-CFM
+# duration predictor, round3_d1_s5 = round2_s5 + the same (research/35 §4).
+SPEAKER_ARMS = frozenset({"round1_spk", "h31_b1", "round2_s2", "round2_s5", "round3_d1", "round3_d1_s5"})
 # S5: the arms with model.dp_stress (and only they)
-DP_STRESS_ARMS = frozenset({"round2_s5"})
+DP_STRESS_ARMS = frozenset({"round2_s5", "round3_d1_s5"})
+# D1: the arms with model.duration_predictor (and only they)
+D1_ARMS = frozenset({"round3_d1", "round3_d1_s5"})
 # H3.1 layer specs, pre-registered (research/26 A7(b), research/32 §8): the last four layers of the frozen
 # Romanian BERT (the primary) or layers 5-8 (the selection candidate, validation only).
 LAYER_SPECS = ([9, 10, 11, 12], [5, 6, 7, 8])
@@ -222,6 +225,35 @@ class DPStressModel(_Strict):
     dim: PosInt
 
 
+def _odd(value: int) -> int:
+    if value % 2 != 1:
+        raise ValueError(f"kernel_size must be odd (a same-length convolution), got {value}")
+    return value
+
+
+def _even(value: int) -> int:
+    if value % 2 != 0:
+        raise ValueError(f"filter_channels must be even (the sinusoidal time embedding), got {value}")
+    return value
+
+
+class DurationFMModel(_Strict):
+    """``model.duration_predictor`` (D1, research/35 §4; D1 brief §4): the OT-CFM duration head ported from
+    shivammehta25/Matcha-TTS ``stoc_dur`` 4c35836 (``matcha.models.components.duration_predictors``). It replaces
+    ``proj_w``'s MSE loss and its durations; ``proj_w`` stays built and unused. Its inits are drawn from a seed derived
+    from the run seed (``matcha.adapter.d1_init_seed``), which the adapter adds: the config has no seed key.
+    ``n_timesteps``/``temperature`` are the inference NFE and noise scale, pinned by the experiment configs at the
+    paper's 10 / 0.667 (THESIS's, research/35 §4)."""
+
+    name: Literal["flow_matching"]
+    filter_channels: Annotated[int, Field(ge=1, strict=True), AfterValidator(_even)]
+    kernel_size: Annotated[int, Field(ge=1, strict=True), AfterValidator(_odd)]
+    p_dropout: Annotated[float, Field(ge=0, lt=1)]
+    sigma_min: Annotated[float, Field(gt=0, lt=1)]
+    n_timesteps: Annotated[int, Field(ge=1, strict=True)]
+    temperature: Annotated[float, Field(gt=0)]
+
+
 class ModelConfig(_Strict):
     """``matcha.models.matcha_tts.MatchaTTS`` arguments. No ``scheduler`` key: the engine path has none."""
 
@@ -243,17 +275,20 @@ class ModelConfig(_Strict):
     optimizer: OptimizerConfig
     word_features: WordFeaturesModel = WordFeaturesModel()
     dp_stress: DPStressModel | None = Field(None, description="S5: stress ids into the duration predictor only")
+    duration_predictor: DurationFMModel | None = Field(None, description="D1: the OT-CFM duration predictor")
 
     @model_serializer(mode="wrap")
     def _omit_dim_0_word_features(self, handler):
         """No ``word_features`` key at ``dim: 0``: the model is built without it (no parameters), and every other
         arm's resolved config, run identity and export config stay what they were before H3.1. Likewise no
-        ``dp_stress`` key while unset (S5)."""
+        ``dp_stress`` key while unset (S5), and no ``duration_predictor`` key while unset (D1)."""
         data = handler(self)
         if self.word_features.dim == 0:
             data.pop("word_features", None)
         if self.dp_stress is None:
             data.pop("dp_stress", None)
+        if self.duration_predictor is None:
+            data.pop("duration_predictor", None)
         return data
 
     @property
@@ -309,6 +344,9 @@ class MatchaRunConfig(_Strict):
             raise ValueError(f"arm {self.arm} {need} model.dp_stress (S5: stress ids into the duration predictor only)")
         if m.dp_stress is not None and m.n_stress != 0:
             raise ValueError("model.dp_stress (S5) gives the encoder no stress: model.n_stress must be 0")
+        if (m.duration_predictor is not None) != (self.arm in D1_ARMS):
+            need = "needs" if self.arm in D1_ARMS else "takes no"
+            raise ValueError(f"arm {self.arm} {need} model.duration_predictor (D1: the OT-CFM duration predictor)")
         if m.needs_stress_ids != (d.stress_mode == "factorised"):
             raise ValueError(
                 f"model.n_stress={m.n_stress}, model.dp_stress={m.dp_stress} doesn't match data.stress_mode="
@@ -321,6 +359,8 @@ class MatchaRunConfig(_Strict):
             )
         if wf.dim > 0 and m.dp_stress is not None:
             raise ValueError("model.word_features and model.dp_stress are separate arms (H3.1 B1, S5): not both")
+        if wf.dim > 0 and m.duration_predictor is not None:
+            raise ValueError("model.word_features and model.duration_predictor are separate arms (H3.1 B1, D1)")
         if wf.dim > 0:
             width = m.encoder.encoder_params.n_channels + (m.spk_emb_dim if m.n_spks > 1 else 0)
             if wf.hidden != width:

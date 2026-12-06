@@ -43,6 +43,12 @@
 - noise: a ``torch.Generator`` seeded with ``item_seed(sampling.seed, item_id)``, drawn on the CPU in float32
   (``MatchaTTS.synthesise(generator=...)`` -> ``CFM.forward``); the global RNG is never used, and the model is
   built under ``torch.random.fork_rng`` so ``load`` leaves it untouched too;
+- D1 durations (an export whose config sets ``model.duration_predictor``, research/35 §4): the OT-CFM duration head
+  samples each item's log-durations at the export's pinned ``n_timesteps``/``temperature`` (10 / 0.667) from a
+  second generator, seeded with ``item_seed(sampling.seed, f"{item_id}#d1-dur")`` (``MatchaTTS.synthesise(
+  dur_generator=...)``), drawn on the CPU in float32. The decoder's generator is unchanged, so for the same item the
+  decoder noise is R1-spk's; ``sampling.nfe``/``temperature`` are the decoder's only. Every other export's call is
+  unchanged;
 - sampler: the fixed-step Euler ODE solver (``cfm.solver: euler``), ``nfe`` = ``n_timesteps``; ``temperature``
   scales the initial noise, ``z = eps * temperature`` (upstream Matcha); ``length_scale`` is 1;
 - H3.1 word features (an export with ``model.word_features.dim > 0``): ``SynthItem`` has no feature field, so the
@@ -292,9 +298,12 @@ class MatchaBackend:
             wf, wi = stack_word_features([(feats, idx)], len(tokens))
             words = {"word_feats": wf.to(self.device), "word_idx": wi.to(self.device)}
         generator = torch.Generator().manual_seed(item_seed(sampling.seed, item.item_id))
+        durs = {}
+        if self.cfg.model.duration_predictor is not None:  # D1: the duration head's own stream, salted item id
+            durs = {"dur_generator": torch.Generator().manual_seed(item_seed(sampling.seed, f"{item.item_id}#d1-dur"))}
         out = self.model.synthesise(
             x, x_lengths, n_timesteps=sampling.nfe, temperature=sampling.temperature, spks=spks, length_scale=1.0,
-            stress=s, generator=generator, **words,
+            stress=s, generator=generator, **words, **durs,
         )  # fmt: skip
         mel = out["decoder_outputs"][0] * self._std + self._mean  # undo mean_std: a contract log-mel
         mel = np.ascontiguousarray(mel.to("cpu", torch.float32).numpy())

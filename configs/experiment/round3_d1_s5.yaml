@@ -1,0 +1,25 @@
+# @package _global_
+# D1+S5 (research/35 §4 item 5; docs/collab/contract/D1-brief.md §3.5): S5 (experiment=round2_s5, unchanged: per-phone
+# stress ids into the duration predictor only, from the A4′ sidecar every run must name) with the D1 OT-CFM duration
+# predictor. S5's stress embedding joins the D1 head's condition after the encoder's detached duration-predictor input,
+# as it joins proj_w's input under S5, so the head takes 64 more input channels. Every other weight starts as S5's at
+# the same seed (gate D0b). Trained only after the D1 gates pass (research/35 §4).
+#   python -m matcha.train_engine experiment=round3_d1_s5 seed=<s> data.stress_labels={sidecar:'<path>',sha256:'<hex>'}
+defaults:
+  - round2_s5
+  - _self_
+
+arm: round3_d1_s5
+round: round3
+tags: ["swara1", "round3", "d1", "s5", "spk"]
+run_name: round3-d1-s5
+model:
+  duration_predictor:
+    name: flow_matching # the only allowed value
+    filter_channels: 256 # = the encoder's filter_channels_dp (configs/model/encoder/default.yaml)
+    kernel_size: 3
+    p_dropout: ${model.encoder.encoder_params.p_dropout}
+    sigma_min: 1.0e-4
+    n_timesteps: 10 # inference NFE, pinned (research/35 §4)
+    temperature: 0.667 # inference temperature, pinned (research/35 §4)
+    # no seed key: the adapter adds seed = d1_init_seed(run seed), as S5 does for dp_stress

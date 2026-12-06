@@ -468,7 +468,17 @@ class TextEncoder(nn.Module):
             c = torch.nn.functional.dropout(c, self.word_dropout, training=True)
         return c.transpose(1, 2)
 
-    def forward(self, x, x_lengths, spks=None, stress=None, word_feats=None, word_idx=None, dp_stress=None):
+    def forward(
+        self,
+        x,
+        x_lengths,
+        spks=None,
+        stress=None,
+        word_feats=None,
+        word_idx=None,
+        dp_stress=None,
+        return_dp_input=False,
+    ):
         """Run forward pass to the transformer based encoder and duration predictor
 
         Args:
@@ -485,6 +495,11 @@ class TextEncoder(nn.Module):
             dp_stress (torch.Tensor, optional): S5 per-token stress ids for the duration predictor only, required
                 exactly when the encoder has ``dp_stress``; such an encoder refuses ``stress``.
                 shape: (batch_size, max_text_length)
+            return_dp_input (bool): D1 only (research/35 §4): skip the duration predictor ``proj_w`` and return the
+                input it would have seen in place of ``logw``: the detached ``x_dp`` (``+ P_d c`` with word features),
+                with S5's stress embedding concatenated after it (``torch.cat([x_dp, emb], 1)``) when the encoder has
+                ``dp_stress``. False (the default, every other caller) is unchanged.
+                shape: (batch_size, n_channels (+ spk_emb_dim) (+ dp_stress dim), max_text_length)
 
         Returns:
             mu (torch.Tensor): average output of the encoder
@@ -523,6 +538,10 @@ class TextEncoder(nn.Module):
         x_dp = torch.detach(x)
         if c is not None:
             x_dp = (x_dp + torch.matmul(self.word_proj_dp, c)) * x_mask  # sg(h') + P_d c: P_d gets dur_loss only
+        if return_dp_input:  # D1: the head's condition, exactly what proj_w would have seen; proj_w isn't called
+            if self.dp_stress_emb is not None:
+                x_dp = torch.cat([x_dp, torch.transpose(self.dp_stress_emb(dp_stress), 1, -1)], dim=1)
+            return mu, x_dp, x_mask
         if self.dp_stress_emb is None:
             logw = self.proj_w(x_dp, x_mask)
         else:  # S5: the stress embedding joins the detached DP input, so it gets the duration loss only

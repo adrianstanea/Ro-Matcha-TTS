@@ -7,6 +7,7 @@ import torch
 import matcha.utils.monotonic_align as monotonic_align  # pylint: disable=consider-using-from-import
 from matcha import utils
 from matcha.models.baselightningmodule import BaseLightningClass
+from matcha.models.components.duration_predictors import build_duration_fm
 from matcha.models.components.flow_matching import CFM
 from matcha.models.components.text_encoder import TextEncoder
 from matcha.utils.model import (
@@ -18,6 +19,11 @@ from matcha.utils.model import (
 )
 
 log = utils.get_pylogger(__name__)
+
+
+def _proj_w_unused_under_d1(module, args):
+    """D1 (THESIS sign-off condition 1b): ``proj_w`` stays built under D1 but is never called; a call raises."""
+    raise RuntimeError("D1: the deterministic duration predictor proj_w must not be called (the D1 head replaces it)")
 
 
 def mas_log_prior(mu_x, y, n_feats):
@@ -59,6 +65,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         n_stress=0,
         word_features=None,
         dp_stress=None,
+        duration_predictor=None,
     ):
         super().__init__()
 
@@ -67,6 +74,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         # dim 0 (every other arm) adds nothing.
         # S5: ``dp_stress`` is ``model.dp_stress`` plus the derived ``seed`` (matcha.adapter.dp_stress_seed), or None
         # (every other arm): ``stress`` ids then go to the duration predictor only, and the encoder gets none.
+        # D1: ``duration_predictor`` is ``model.duration_predictor`` plus the derived ``seed``
+        # (matcha.adapter.d1_init_seed), or None (every other arm, and then nothing below changes): see the end.
         wf = dict(word_features or {})
         word_dim = int(wf.get("dim", 0))
         if word_dim > 0:
@@ -114,12 +123,34 @@ class MatchaTTS(BaseLightningClass):  # 🍵
 
         self.update_data_statistics(data_statistics)
 
+        # D1 (research/35 §4, D1 brief §3.2): the OT-CFM duration head, built last and only under D1, its default
+        # inits drawn from the derived seed inside fork_rng, so every module above initialises exactly as R1-spk's
+        # (gate D0b). proj_w stays built (same init draws) but is never called: a forward pre-hook raises.
+        self.dur_fm = None
+        if duration_predictor is not None:
+            dp = dict(duration_predictor)
+            if dp.pop("name", None) != "flow_matching":
+                raise ValueError(f"duration_predictor {duration_predictor}: name must be flow_matching")
+            in_channels = encoder.encoder_params.n_channels + (spk_emb_dim if n_spks > 1 else 0)
+            if dp_stress is not None:  # D1+S5: the stress embedding joins the head's condition
+                in_channels += int(dp_stress["dim"])
+            self.dur_fm = build_duration_fm(int(dp.pop("seed")), in_channels=in_channels, **dp)
+            self.encoder.proj_w.register_forward_pre_hook(_proj_w_unused_under_d1)
+
     def _encode(self, x, x_lengths, spks, stress, word_feats, word_idx):
         """The text encoder, with ``stress`` routed: S5 gives the ids to the duration predictor only; every other arm
-        passes them to the encoder as before."""
+        passes them to the encoder as before. Returns (mu_x, logw, x_mask, cond): every arm but D1 gets the encoder's
+        own ``logw`` and ``cond`` None; D1 gets ``logw`` None and ``cond``, the D1 head's condition (the encoder's
+        detached duration-predictor input, with S5's stress embedding under D1+S5), and proj_w is not called."""
+        d1 = {} if self.dur_fm is None else {"return_dp_input": True}
         if self.dp_stress:
-            return self.encoder(x, x_lengths, spks, None, word_feats, word_idx, dp_stress=stress)
-        return self.encoder(x, x_lengths, spks, stress, word_feats, word_idx)
+            out = self.encoder(x, x_lengths, spks, None, word_feats, word_idx, dp_stress=stress, **d1)
+        else:
+            out = self.encoder(x, x_lengths, spks, stress, word_feats, word_idx, **d1)
+        if self.dur_fm is None:
+            return (*out, None)
+        mu_x, cond, x_mask = out
+        return mu_x, None, x_mask, cond
 
     @torch.inference_mode()
     def synthesise(
@@ -134,6 +165,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         generator=None,
         word_feats=None,
         word_idx=None,
+        dur_generator=None,
     ):
         """
         Generates mel-spectrogram from text. Returns:
@@ -156,6 +188,9 @@ class MatchaTTS(BaseLightningClass):  # 🍵
                 the CPU in float32) instead of the global RNG. None (the default) is unchanged.
             word_feats, word_idx (torch.Tensor, optional): H3.1 word features (B, max_words + 1, dim) with the zero
                 row 0, and each token's row (B, max_text_length); required exactly when the model has them.
+            dur_generator (torch.Generator): D1 only, and required there: the D1 head's noise comes from it (drawn on
+                the CPU in float32), never from the global RNG; the decoder's noise still comes from ``generator``.
+                Refused for every other arm.
 
         Returns:
             dict: {
@@ -180,8 +215,17 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             # Get speaker embedding
             spks = self.spk_emb(spks.long())
 
+        if (dur_generator is None) != (self.dur_fm is None):
+            raise ValueError(
+                "D1 synthesis needs dur_generator (the duration head's noise)"
+                if self.dur_fm is not None
+                else "this model has no D1 duration head; got dur_generator"
+            )
+
         # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
-        mu_x, logw, x_mask = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
+        mu_x, logw, x_mask, cond = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
+        if self.dur_fm is not None:  # D1: sampled log-durations, from the head's own generator
+            logw = self.dur_fm(cond, x_mask, dur_generator)
 
         w = torch.exp(logw) * x_mask
         w_ceil = torch.ceil(w) * length_scale
@@ -256,8 +300,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             # Get speaker embedding
             spks = self.spk_emb(spks)
 
-        # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
-        mu_x, logw, x_mask = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
+        # Get encoder_outputs `mu_x` and log-scaled token durations `logw` (D1: the head's condition `cond` instead)
+        mu_x, logw, x_mask, cond = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
         y_max_length = y.shape[-1]
 
         y_mask = sequence_mask(y_lengths, y_max_length).unsqueeze(1).to(x_mask)
@@ -275,7 +319,10 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         # Compute loss between predicted log-scaled durations and those obtained from MAS
         # refered to as prior loss in the paper
         logw_ = torch.log(1e-8 + torch.sum(attn.unsqueeze(1), -1)) * x_mask
-        dur_loss = duration_loss(logw, logw_, x_lengths)
+        if self.dur_fm is None:
+            dur_loss = duration_loss(logw, logw_, x_lengths)
+        else:  # D1: the OT-CFM loss replaces it, weight 1 (draws t and z from the global RNG)
+            dur_loss = self.dur_fm.compute_loss(logw_, cond, x_mask)
 
         # Cut a small segment of mel-spectrogram in order to increase batch size
         #   - "Hack" taken from Grad-TTS, in case of Grad-TTS, we cannot train batch size 32 on a 24GB GPU without it
