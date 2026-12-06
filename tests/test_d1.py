@@ -3,8 +3,8 @@
 
 Pre-registered CPU gates. The criteria are the brief's §6, written here before the D1 code was run; the pinned values
 were computed as stated next to them. ``round3_d1`` = R1-spk + ``model.duration_predictor`` (the head ``dur_fm``);
-``round3_d1_s5`` = S5 + the same. D1b (the bimodal toy) is not a test yet: its dry run is ``scripts/d1b_toy.py`` and
-its thresholds are signed after it (brief §6).
+``round3_d1_s5`` = S5 + the same. D1b (the bimodal toy) had its dry run in ``scripts/d1b_toy.py`` first; its rule was
+signed after it (research/35 §4.1) and is the last gate below.
 
 - **D0, flag off = the base commit.** For round1_spk, round2_s2, round2_s5 and h31_b1, the probe of
   ``tests/_d1_probe.py`` (state_dict keys and tensors, the global RNG state after the build, a fixed-seed train-mode
@@ -41,9 +41,16 @@ its thresholds are signed after it (brief §6).
   ``temperature`` <= 0, ``sigma_min`` outside (0, 1), an even ``kernel_size``, an odd ``filter_channels``,
   ``p_dropout`` 1, a ``seed`` key, word features with D1. ``d1_init_seed`` is sha256("ro-tts/d1/dur_fm/<seed>")'s first
   8 bytes, big-endian, >> 1.
-- **Training path.** Under D1 ``dur_loss`` is the head's CFM loss; it reaches only ``dur_fm.`` parameters (``proj_w``
-  gets no gradient), and the prior and flow-matching losses never reach the head. Under D1+S5 the stress embedding
-  gets no gradient either (upstream's ``enc_outputs.detach()`` inside ``compute_loss``; documented, see the D1 result).
+- **Training path (THESIS ruling, research/35 §4.1, collab/thesis 06dc82b: no in-loss detach).** Under D1
+  ``dur_loss`` is the head's CFM loss; on a D1 step it reaches every ``dur_fm.`` parameter and nothing outside the head
+  (no ``proj_w``, encoder, speaker-embedding or decoder parameter). On a D1+S5 step it reaches the head and S5's
+  stress embedding (a non-zero gradient), and no encoder, speaker-embedding or decoder parameter. The prior and
+  flow-matching losses never reach the head.
+- **D1b, the bimodal toy (THESIS final rule, research/35 §4.1, set after the declared dry run; ``scripts/d1b_toy.py``,
+  budget unchanged: 4,000 steps, 4,096 samples, NFE 10, temperature 0.667).** For every seed 1-3: (a') the mass within
+  ±0.35 of log sqrt(27) is <= 0.239 (halfway between a perfect two-mode fit, .006, and the moment-matched single
+  Gaussian, .472); (b') each mode's share of the mass in the two ±0.35 mode windows is in [0.25, 0.75]; (c) the
+  deterministic predictor is within ±0.05 of log sqrt(27). Marked slow (about 6 CPU minutes).
 - **Engine path (added after the first gate run).** round3_d1 trains 2 tiny CPU fp32 steps through
   ``matcha.train_engine``; the export records the block and carries the head, the head moved from its init and
   ``proj_w`` did not, the logged ``dur_loss`` is finite, and ``check_backend`` passes on the export.
@@ -681,10 +688,33 @@ def test_training_gradient_routing(arm):
     dur, prior, diff, _ = model(**batch_for("round2_s5" if "s5" in arm else "round1_spk"))
     from_dur, from_prior, from_diff = _grads(model, dur), _grads(model, prior), _grads(model, diff)
     head = {n for n, _ in model.named_parameters() if n.startswith("dur_fm.")}
-    assert from_dur == head  # every head parameter, nothing else: no proj_w, no encoder (the detach)
+    stress = {"encoder.dp_stress_emb.weight"} if arm == "round3_d1_s5" else set()
+    assert stress <= {n for n, _ in model.named_parameters()}
+    # D1: every head parameter and nothing else (no proj_w, encoder, speaker embedding or decoder: x_dp is detached).
+    # D1+S5: the same plus S5's stress embedding, which trains from the D1 loss (no in-loss detach, research/35 §4.1).
+    assert from_dur == head | stress
+    assert not any(n.startswith(("decoder.", "spk_emb.", "encoder.proj_w.")) for n in from_dur)
     assert not (from_prior | from_diff) & head
-    # D1+S5: upstream's enc_outputs.detach() inside compute_loss also stops the stress embedding's gradient
-    assert "encoder.dp_stress_emb.weight" not in from_dur
+
+
+@pytest.mark.slow
+def test_d1b_bimodal_toy_rule():
+    """D1b (THESIS final rule, research/35 §4.1): every seed passes (a') the dip, (b') the mode balance and (c) the
+    deterministic predictor, at the dry run's unchanged budget."""
+    spec = importlib.util.spec_from_file_location("d1b_toy", ROOT / "scripts" / "d1b_toy.py")
+    toy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(toy)
+    assert (toy.STEPS, toy.SEEDS, toy.BATCH * toy.TOKENS, toy.N_SAMPLE_SEQ * toy.TOKENS) == (
+        4000,
+        (1, 2, 3),
+        1024,
+        4096,
+    )
+    assert (toy.HEAD["n_timesteps"], toy.HEAD["temperature"], toy.WINDOW) == (10, 0.667, 0.35)
+    rows = [toy.run_seed(s, toy.STEPS) for s in toy.SEEDS]
+    for row in rows:
+        verdict = toy.d1b_rule(row)
+        assert all(verdict.values()), (row, verdict)
 
 
 # === Precision (kernel-numerics-verifier, CPU part) ================================================================

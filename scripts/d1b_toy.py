@@ -1,5 +1,12 @@
-"""D1b dry run (docs/collab/contract/D1-brief.md §6; research/35 §4): the D1 head on a bimodal 1-D toy, before any
-threshold is fixed. It prints numbers only; THESIS signs the thresholds after reading them.
+"""D1b (docs/collab/contract/D1-brief.md §6; research/35 §4): the D1 head on a bimodal 1-D toy. The dry run came
+first and printed numbers only; THESIS then signed the rule (research/35 §4.1, collab/thesis 06dc82b, disclosed as
+set after the declared dry run), ``d1b_rule`` below, which ``tests/test_d1.py::test_d1b_bimodal_toy_rule`` applies to
+every seed. The budget is the dry run's, unchanged.
+
+Rule, per seed (all three must pass): (a') dip: the mass within ±0.35 of log sqrt(27) is <= 0.239, halfway between a
+perfect two-mode fit (.006) and the single Gaussian with the mixture's mean and SD (.472); (b') balance: each mode's
+share of the mass in the two ±0.35 mode windows is in [0.25, 0.75]; (c) the deterministic predictor is within ±0.05
+of log sqrt(27). The dry run's candidate "(a) >= 30 % near each mode" was dropped: the single Gaussian passes it.
 
 Design (the brief's, with the budget fixed here):
 
@@ -54,6 +61,21 @@ LOG_MEAN = math.log(math.sqrt(27.0))
 WINDOW = 0.35
 N_SAMPLE_SEQ = 64  # x TOKENS = 4,096 samples
 TAIL = 200
+# THESIS's final D1b rule (research/35 §4.1)
+DIP_MAX = 0.239
+BALANCE = (0.25, 0.75)
+DET_MAX_DEV = 0.05
+
+
+def d1b_rule(row: dict) -> dict:
+    """The THESIS D1b rule on one seed's row: {criterion: passed}."""
+    in_modes = row["frac_within_mode_log3"] + row["frac_within_mode_log9"]
+    share3 = row["frac_within_mode_log3"] / in_modes if in_modes > 0 else float("nan")
+    return {
+        "a_dip": row["frac_within_log_mean"] <= DIP_MAX,
+        "b_balance": BALANCE[0] <= share3 <= BALANCE[1],  # share9 = 1 - share3, same interval
+        "c_deterministic": row["det_max_abs_dev_from_log_mean"] <= DET_MAX_DEV,
+    }
 
 
 def condition() -> torch.Tensor:
@@ -134,9 +156,14 @@ def main() -> int:
     print("\t".join(cols))
     for r in rows:
         print("\t".join(f"{r[c]:.4f}" if isinstance(r[c], float) else str(r[c]) for c in cols))
+    verdicts = [d1b_rule(r) for r in rows]
+    for r, v in zip(rows, verdicts, strict=True):
+        print(f"seed {r['seed']} rule: {v}")
+    passed = all(all(v.values()) for v in verdicts)
+    print(f"D1b rule (research/35 §4.1): {'PASS' if passed else 'FAIL'}")
     if args.json:
         args.json.write_text(json.dumps(rows, indent=1))
-    return 0
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

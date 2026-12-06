@@ -8,8 +8,13 @@ TTS? Probably! Especially for spontaneous speech", Interspeech 2024, https://arx
 
 The maths is upstream's, op for op (gate D1a: bitwise equal in fp32 to the upstream module): ``sigma_min``, the
 training path (``t ~ U(0, 1)`` per utterance and ``z ~ N(0, I)`` from the global RNG, the OT path, the loss
-``sum / (sum(mask) * u.shape[1])`` with ``u`` unmasked, ``t.squeeze()``, ``enc_outputs.detach()``) and the fixed-step
-Euler solver. Changes, all outside the maths:
+``sum / (sum(mask) * u.shape[1])`` with ``u`` unmasked, ``t.squeeze()``) and the fixed-step Euler solver. Changes:
+
+- **no in-loss detach** (THESIS ruling, research/35 §4.1, collab/thesis 06dc82b; a deviation from upstream line 204,
+  ``enc_outputs = enc_outputs.detach()``): the caller detaches what must not train. Under D1 the condition is the
+  encoder's already-detached ``x_dp`` (speaker channels included), so nothing changes there; under D1+S5 it also holds
+  S5's stress embedding, which therefore trains from the D1 loss as it trains from the duration loss under S5. The
+  head's loss, gradients and samples are unchanged (gate D1a);
 
 - the constructor takes plain arguments (``in_channels`` = the condition's channels) instead of upstream's ``params``;
 - ``n_timesteps`` and ``temperature`` are the module's own, from the config (pinned 10 / 0.667, the paper's settings),
@@ -160,8 +165,9 @@ class FlowMatchingDurationPrediction(nn.Module):
         ``t`` (``torch.rand``) and ``z`` (``torch.randn_like``) from the global RNG, as upstream."""
         self._check_condition(enc_outputs)
         with torch.autocast(device_type=enc_outputs.device.type, enabled=False):
+            # no enc_outputs.detach() (upstream line 204; THESIS ruling, research/35 §4.1): the caller detaches x_dp,
+            # and under D1+S5 the stress embedding in the condition trains from this loss, as under S5
             x1, enc_outputs, mask = x1.float(), enc_outputs.float(), mask.float()
-            enc_outputs = enc_outputs.detach()  # don't update encoder from the duration predictor
             b, _, t = enc_outputs.shape
 
             # random timestep
