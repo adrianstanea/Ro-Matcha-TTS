@@ -671,6 +671,17 @@ def test_head_constructor_refusals():
         build_duration_fm(-1, **good)
 
 
+def test_model_without_the_adapters_seed_is_refused():
+    """The configs carry no seed key (MatchaAdapter.build_model adds d1_init_seed): building MatchaTTS from the model
+    config directly names that, rather than failing with a bare KeyError."""
+    import hydra
+
+    model_cfg = arm_cfg("round3_d1").model.model_dump(by_alias=True) | {"n_spks": 16}
+    assert "seed" not in model_cfg["duration_predictor"]
+    with pytest.raises(ValueError, match="d1_init_seed"):
+        hydra.utils.instantiate(model_cfg)
+
+
 # === Training path =================================================================================================
 
 

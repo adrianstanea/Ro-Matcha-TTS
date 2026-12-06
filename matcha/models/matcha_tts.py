@@ -134,6 +134,11 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             in_channels = encoder.encoder_params.n_channels + (spk_emb_dim if n_spks > 1 else 0)
             if dp_stress is not None:  # D1+S5: the stress embedding joins the head's condition
                 in_channels += int(dp_stress["dim"])
+            if "seed" not in dp:  # only MatchaAdapter.build_model adds it; the configs have no seed key
+                raise ValueError(
+                    "duration_predictor needs its init seed, matcha.adapter.d1_init_seed(run seed): build the model "
+                    "with MatchaAdapter.build_model"
+                )
             self.dur_fm = build_duration_fm(int(dp.pop("seed")), in_channels=in_channels, **dp)
             self.encoder.proj_w.register_forward_pre_hook(_proj_w_unused_under_d1)
 
