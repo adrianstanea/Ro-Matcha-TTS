@@ -44,6 +44,9 @@ its thresholds are signed after it (brief §6).
 - **Training path.** Under D1 ``dur_loss`` is the head's CFM loss; it reaches only ``dur_fm.`` parameters (``proj_w``
   gets no gradient), and the prior and flow-matching losses never reach the head. Under D1+S5 the stress embedding
   gets no gradient either (upstream's ``enc_outputs.detach()`` inside ``compute_loss``; documented, see the D1 result).
+- **Engine path (added after the first gate run).** round3_d1 trains 2 tiny CPU fp32 steps through
+  ``matcha.train_engine``; the export records the block and carries the head, the head moved from its init and
+  ``proj_w`` did not, the logged ``dur_loss`` is finite, and ``check_backend`` passes on the export.
 - **Precision (kernel-numerics-verifier, the CPU part).** The head's loss, gradients and samples are bitwise the same
   with and without autocast around the forwards (CPU bfloat16 here; the backward outside it, as the engine runs it;
   the V100 fp16 check is a P-gate), and in float32.
@@ -58,6 +61,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
@@ -557,6 +561,39 @@ def test_d1c_backend_patched_head_gives_r1spk_mel_and_conformance(exports):
     assert got.failure is None and got.mel.shape == want.mel.shape and (got.mel == want.mel).all()
     expected = torch.Generator().manual_seed(item_seed(SAMPLING.seed, "rotts-0001#d1-dur")).get_state()
     assert len(calls) == 1 and torch.equal(calls[0], expected)
+
+
+@needs_manifest
+def test_d1_trains_through_the_engine_and_synthesises(tmp_path):
+    """round3_d1 end to end on the CPU: 2 engine steps (tiny dims, fp32) write an export whose config records the
+    block and whose weights carry the head; the head moved from its init while proj_w (built, unused) did not; the
+    logged dur_loss is finite; the backend loads it and check_backend passes."""
+    from accelerate.utils import set_seed
+    from ro_tts_infer.export import read_export
+    from ro_tts_infer.testing import check_backend
+    from test_backend import N_SPK, make_export
+
+    from matcha.adapter import MatchaAdapter
+    from matcha.backend import MatchaBackend
+    from matcha.engine_config import MatchaRunConfig
+
+    path = make_export(tmp_path, "round1_spk", "experiment=round3_d1", f"data.n_spks={N_SPK}")
+    raw = torch.load(path, weights_only=True)
+    assert raw["config"]["arm"] == "round3_d1" and raw["config"]["model"]["duration_predictor"]["n_timesteps"] == 10
+    c = MatchaRunConfig.model_validate(raw["config"])
+    with torch.random.fork_rng(devices=[]):
+        set_seed(c.seed)  # as the engine builds (effective_init_seed = seed)
+        init = MatchaAdapter(c, speakers=read_export(path).speaker_map).build_model().state_dict()
+    trained = raw["model"]
+    assert set(trained) == set(init)
+    assert not torch.equal(trained["dur_fm.estimator.conv_1.weight"], init["dur_fm.estimator.conv_1.weight"])
+    for k in (k for k in init if k.startswith("encoder.proj_w.")):
+        assert torch.equal(trained[k], init[k]), k  # no gradient: Adam leaves it
+    rows = [json.loads(line) for line in (path.parents[1] / "metrics.jsonl").read_text().splitlines() if line]
+    dur = [r["dur_loss"] for r in rows if "dur_loss" in r]
+    assert len(dur) == 2 and all(math.isfinite(v) for v in dur)
+    summary = check_backend(MatchaBackend, path)
+    assert summary["items"] == 3 and all(n > 0 for n in summary["frames"].values())
 
 
 # === Config ========================================================================================================
