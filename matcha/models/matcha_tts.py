@@ -132,12 +132,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             mode = cfg.get("mode")
             if mode not in SFM_MODES:
                 raise ValueError(f"sfm {sfm}: mode must be one of {SFM_MODES}")
-            refused = {
-                "n_stress > 0": n_stress > 0, "word_features": word_dim > 0, "dp_stress": dp_stress is not None,
-                "out_size": out_size is not None,
-            }  # fmt: skip
-            if any(refused.values()):
-                raise ValueError(f"M1 (sfm) refuses {[k for k, v in refused.items() if v]} (M1 brief §3.3)")
+            if out_size is not None:  # stress ids, dp_stress and word features: add_sfm_heads refuses them
+                raise ValueError("M1 (sfm) refuses out_size (a crop; M1 brief §3.3)")
             if "seed" not in cfg:  # only MatchaAdapter.build_model adds it; the configs have no seed key
                 raise ValueError(
                     "sfm needs its init seed, matcha.adapter.m1_init_seed(run seed): build the model with "
@@ -166,31 +162,19 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         return self.encoder.forward_smooth(h_y.transpose(1, 2), y_mask)
 
     def get_losses(self, batch):
-        """Every arm but M1/M1-abl: ``BaseLightningClass.get_losses``, unchanged. M1/M1-abl: the losses of
-        ``get_losses_and_stats`` (THESIS's §10 answer 4 on the M1 brief)."""
-        if self.sfm is None:
-            return super().get_losses(batch)
+        """The losses of ``get_losses_and_stats``: every arm but M1/M1-abl ``BaseLightningClass.get_losses``,
+        unchanged; M1/M1-abl their own (THESIS's §10 answer 4 on the M1 brief)."""
         return self.get_losses_and_stats(batch)[0]
 
     def get_losses_and_stats(self, batch):
-        """M1/M1-abl: (losses, stats). Losses, all weight 1 (their sum is the training loss): M1 ``dur_loss``,
-        ``prior_loss``, ``sfm_loss`` (the SFM flow-matching term), ``coarse_loss``, ``mu_loss``, ``t_loss``,
-        ``sigma_loss``; M1-abl ``dur_loss``, ``prior_loss``, ``diff_loss`` (R1-spk's CFM loss with mu := X_h),
-        ``coarse_loss``. Stats (M1 only, logged, never summed): ``BASECFM.compute_loss_sfm``'s ``sfm/*`` batch means."""
+        """(losses, stats); the training loss is the sum of the losses, all weight 1, and the stats are only logged.
+        Every arm but M1/M1-abl: ``BaseLightningClass.get_losses`` and no stats. M1: ``dur_loss``, ``prior_loss``,
+        ``sfm_loss`` (the SFM flow-matching term), ``coarse_loss``, ``mu_loss``, ``t_loss``, ``sigma_loss``, and
+        ``BASECFM.compute_loss_sfm``'s ``sfm/*`` batch means; M1-abl: ``dur_loss``, ``prior_loss``, ``diff_loss``
+        (R1-spk's CFM loss with mu := X_h), ``coarse_loss``, no stats."""
         if self.sfm is None:
-            raise ValueError("get_losses_and_stats is M1's (model.sfm); this model has none")
-        dur_loss, prior_loss, flow_loss, _, extra = self(
-            x=batch["x"],
-            x_lengths=batch["x_lengths"],
-            y=batch["y"],
-            y_lengths=batch["y_lengths"],
-            spks=batch["spks"],
-            out_size=self.out_size,
-            durations=batch["durations"],
-            stress=batch.get("stress"),
-            word_feats=batch.get("word_feats"),
-            word_idx=batch.get("word_idx"),
-        )
+            return super().get_losses(batch), {}
+        dur_loss, prior_loss, flow_loss, _, extra = self._forward_batch(batch)
         flow_key = "sfm_loss" if self.sfm == "sfm" else "diff_loss"
         losses = {"dur_loss": dur_loss, "prior_loss": prior_loss, flow_key: flow_loss} | extra["losses"]
         return losses, extra["stats"]
@@ -283,14 +267,13 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         attn_mask = x_mask.unsqueeze(-1) * y_mask.unsqueeze(2)
         attn = generate_path(w_ceil.squeeze(1), attn_mask.squeeze(1)).unsqueeze(1)
 
-        # Align encoded text and get mu_y
-        mu_y = torch.matmul(attn.squeeze(1).transpose(1, 2), mu_x.transpose(1, 2))
-        mu_y = mu_y.transpose(1, 2)
-        encoder_outputs = mu_y[:, :, :y_max_length]
-
         # Generate sample tracing the probability flow
         sfm_info = None
         if self.sfm is None:
+            # Align encoded text and get mu_y
+            mu_y = torch.matmul(attn.squeeze(1).transpose(1, 2), mu_x.transpose(1, 2))
+            mu_y = mu_y.transpose(1, 2)
+            encoder_outputs = mu_y[:, :, :y_max_length]
             decoder_outputs = self.decoder(mu_y, y_mask, n_timesteps, temperature, spks, generator=generator)
         else:  # M1 / M1-abl: the coarse mel is the encoder output; the decoder starts from the head's X_h
             x_g, xp, tp, logsigma_p = self._smooth(h, attn, y_mask)

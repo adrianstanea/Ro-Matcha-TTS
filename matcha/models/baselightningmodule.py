@@ -64,23 +64,23 @@ class BaseLightningClass(LightningModule, ABC):
 
         return {"optimizer": optimizer}
 
-    def get_losses(self, batch):
-        x, x_lengths = batch["x"], batch["x_lengths"]
-        y, y_lengths = batch["y"], batch["y_lengths"]
-        spks = batch["spks"]
-
-        dur_loss, prior_loss, diff_loss, *_ = self(
-            x=x,
-            x_lengths=x_lengths,
-            y=y,
-            y_lengths=y_lengths,
-            spks=spks,
+    def _forward_batch(self, batch):
+        """The model's forward on a training batch: its whole return tuple (the losses first)."""
+        return self(
+            x=batch["x"],
+            x_lengths=batch["x_lengths"],
+            y=batch["y"],
+            y_lengths=batch["y_lengths"],
+            spks=batch["spks"],
             out_size=self.out_size,
             durations=batch["durations"],
             stress=batch.get("stress"),
             word_feats=batch.get("word_feats"),
             word_idx=batch.get("word_idx"),
         )
+
+    def get_losses(self, batch):
+        dur_loss, prior_loss, diff_loss, *_ = self._forward_batch(batch)
         return {
             "dur_loss": dur_loss,
             "prior_loss": prior_loss,

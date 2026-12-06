@@ -6,18 +6,12 @@
 # Losses: dur + prior + coarse + diff, weight 1. No mu/t/sigma losses, no alpha. Inference: NFE 10, temperature 0.667.
 #   python -m matcha.train_engine experiment=round3_m1_abl seed=<s>
 defaults:
-  - round1_spk
+  - round3_m1 # the same build and sfm block (R1-spk + model.sfm); only the mode, arm, tags and run name differ
   - _self_
 
 arm: round3_m1_abl
-round: round3
 tags: ["swara1", "round3", "m1_abl", "spk"]
 run_name: round3-m1-abl
 model:
   sfm:
     mode: abl # sfm (round3_m1) | abl (this arm); any other value is refused
-    smoothing_layers: 1
-    head_filter_channels: ${model.encoder.encoder_params.filter_channels_dp} # 256
-    head_kernel_size: 3
-    head_p_dropout: ${model.encoder.encoder_params.p_dropout} # 0.1
-    # no seed key: the adapter adds seed = m1_init_seed(run seed), the same as M1's

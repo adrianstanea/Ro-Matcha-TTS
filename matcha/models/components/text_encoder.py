@@ -489,9 +489,8 @@ class TextEncoder(nn.Module):
             raise ValueError(f"M1: the smoothing layer is the encoder's last; the encoder has {self.encoder.n_layers}")
         if self.stress_emb is not None or self.dp_stress_emb is not None or self.word_dim > 0:
             raise ValueError("M1 (SFM) is built on R1-spk only: no stress ids, no dp_stress, no word features")
-        hidden = self.n_channels + (self.spk_emb_dim if self.n_spks > 1 else 0)
         self.proj_mu, self.proj_sfm = build_sfm_heads(
-            seed, hidden, self.n_feats, filter_channels, kernel_size, p_dropout
+            seed, self.proj_w.in_channels, self.n_feats, filter_channels, kernel_size, p_dropout
         )
         self.smoothing_layers = smoothing_layers
 

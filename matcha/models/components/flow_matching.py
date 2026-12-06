@@ -237,7 +237,7 @@ class BASECFM(torch.nn.Module, ABC):
         evaluating the estimator at the grid points, x <- x + (t_{k+1} - t_k) v(x, t_k), as torchdiffeq's fixed-grid
         ``euler`` does. t_start: (B, 1, 1). The estimator gets zeros in its mu slot and the per-item times (B,)."""
         grid = torch.stack(
-            [torch.linspace(float(t0), 1, n_timesteps + 1, device=x.device) for t0 in t_start.reshape(-1)]
+            [torch.linspace(t0, 1, n_timesteps + 1, device=x.device) for t0 in t_start.reshape(-1).tolist()]
         )
         mu0 = torch.zeros_like(x)  # the unconditioned estimator (brief §1)
         for k in range(n_timesteps):

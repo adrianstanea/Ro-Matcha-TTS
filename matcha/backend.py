@@ -283,8 +283,7 @@ class MatchaBackend:
     def _alpha(self, sampling: SamplingSpec) -> float | None:
         """M1's alpha (see the module docstring), required; None for every other export, which refuses one."""
         pinned = getattr(sampling, "alpha", None)  # ro_tts_infer's SamplingSpec has no alpha yet (interface gap)
-        sfm = self.cfg.model.sfm
-        if sfm is None or sfm.mode != "sfm":
+        if self.model.sfm != "sfm":
             if pinned is not None:
                 raise ValueError("sampling.alpha is M1's (model.sfm mode sfm) inference scale; this export takes none")
             return None
@@ -329,17 +328,16 @@ class MatchaBackend:
             words = {"word_feats": wf.to(self.device), "word_idx": wi.to(self.device)}
         generator = torch.Generator().manual_seed(item_seed(sampling.seed, item.item_id))
         alpha = self._alpha(sampling)
-        if alpha is not None:  # M1 only: SFM's inference scale
-            words = words | {"alpha": alpha}
         out = self.model.synthesise(
             x, x_lengths, n_timesteps=sampling.nfe, temperature=sampling.temperature, spks=spks, length_scale=1.0,
-            stress=s, generator=generator, **words,
+            stress=s, generator=generator, alpha=alpha, **words,
         )  # fmt: skip
         if "sfm" in out:  # M1: the per-item SFM values, for the alpha record and the evaluation (brief §3.6)
-            info = out["sfm"]
-            self.sfm_metadata[(item.item_id, sampling.seed, alpha)] = {
-                k: float(info[k][0]) for k in ("t_hat", "sigma2_hat", "t_tilde", "delta")
-            } | {"alpha": float(info["alpha"])}
+            keys = ("t_hat", "sigma2_hat", "t_tilde", "delta")
+            values = torch.stack([out["sfm"][k][0] for k in keys]).tolist()  # one device sync
+            self.sfm_metadata[(item.item_id, sampling.seed, alpha)] = dict(zip(keys, values, strict=True)) | {
+                "alpha": alpha
+            }
         mel = out["decoder_outputs"][0] * self._std + self._mean  # undo mean_std: a contract log-mel
         mel = np.ascontiguousarray(mel.to("cpu", torch.float32).numpy())
         # the only model signal: no frame was aligned to any token (zero duration sum)

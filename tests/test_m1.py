@@ -110,13 +110,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from _m1_probe import LABELS, batch_for, fingerprint, probe  # noqa: E402
+from _m1_probe import LABELS, batch_for, fingerprint, probe, speakers  # noqa: E402
 from _m1_probe import build as build_arm  # noqa: E402
 from _m1_probe import cfg as arm_cfg  # noqa: E402
-from matcha.adapter import dp_stress_seed, m1_init_seed  # noqa: E402
-from matcha.models.components.flow_matching import BASECFM, CFM  # noqa: E402
-from matcha.models.components.text_encoder import TextEncoder, build_sfm_heads  # noqa: E402
 
+from matcha.adapter import dp_stress_seed, m1_init_seed  # noqa: E402
+from matcha.models.components.flow_matching import BASECFM, CFM, check_sfm_alpha  # noqa: E402
+from matcha.models.components.text_encoder import DurationPredictor, TextEncoder, build_sfm_heads  # noqa: E402
 from ro_tts_infer.backend import item_seed  # noqa: E402
 
 VAL = Path(os.environ.get("ROUND1_MANIFEST", "/store/manifests/swara1-round1-f30751f/val.jsonl"))
@@ -221,6 +221,11 @@ def _sha_tensors(named: dict) -> str:
     return fingerprint(sorted(named.items()))
 
 
+def _heads(arm: str, *extra: str) -> dict:
+    """The SFM heads' state_dict entries of ``arm`` built at seed 1 (plus ``extra`` overrides)."""
+    return {k: v for k, v in build_arm(arm, *extra)[1].state_dict().items() if k.startswith(NEW)}
+
+
 def _train_batch(arm="round1_spk"):
     return batch_for(arm) | {"durations": None}
 
@@ -273,22 +278,19 @@ def test_d0b_every_existing_parameter_and_the_rng_are_r1spks(arm):
 
 
 def test_d0b_m1_and_m1_abl_heads_are_bitwise_equal():
-    heads = [{k: v for k, v in build_arm(arm)[1].state_dict().items() if k.startswith(NEW)} for arm in M1_ARMS]
+    heads = [_heads(arm) for arm in M1_ARMS]
     assert heads[0].keys() == heads[1].keys() == NEW_KEYS
     for k in NEW_KEYS:
         assert torch.equal(heads[0][k], heads[1][k]), k
 
 
 def test_d0b_heads_follow_the_derived_seed():
-    head = {k: v for k, v in build_arm("round3_m1")[1].state_dict().items() if k.startswith(NEW)}
-    other = {k: v for k, v in build_arm("round3_m1", "seed=2")[1].state_dict().items() if k.startswith(NEW)}
+    head, other = _heads("round3_m1"), _heads("round3_m1", "seed=2")
     assert not torch.equal(head["encoder.proj_sfm.conv_1.weight"], other["encoder.proj_sfm.conv_1.weight"])
     assert not torch.equal(head["encoder.proj_mu.weight"], other["encoder.proj_mu.weight"])
     # stock defaults from the derived seed: the same modules built after seeding the CPU generator directly
     torch.default_generator.manual_seed(m1_init_seed(1))
     proj_mu = torch.nn.Conv1d(256, 80, 1)
-    from matcha.models.components.text_encoder import DurationPredictor
-
     proj_sfm = DurationPredictor(256, 256, 3, 0.1, out_channels=82)
     plain = {f"encoder.proj_mu.{k}": v for k, v in proj_mu.state_dict().items()}
     plain |= {f"encoder.proj_sfm.{k}": v for k, v in proj_sfm.state_dict().items()}
@@ -386,16 +388,19 @@ def _cfm_params():
     return SimpleNamespace(solver="euler", sigma_min=SIGMA_MIN)
 
 
-def our_cfm(stub):
-    cfm = BASECFM(n_feats=80, cfm_params=_cfm_params(), n_spks=16, spk_emb_dim=64)
-    cfm.estimator = Ours(stub)
+def _cfm(estimator, n_spks=16, cls=BASECFM):
+    """A bare ``BASECFM`` (``cls``: ours or upstream's) with ``estimator`` in place of the decoder."""
+    cfm = cls(n_feats=80, cfm_params=_cfm_params(), n_spks=n_spks, spk_emb_dim=64)
+    cfm.estimator = estimator
     return cfm
+
+
+def our_cfm(stub):
+    return _cfm(Ours(stub))
 
 
 def their_cfm(up, stub):
-    cfm = up.fm.BASECFM(n_feats=80, cfm_params=_cfm_params(), n_spks=16, spk_emb_dim=64)
-    cfm.estimator = Theirs(stub)
-    return cfm
+    return _cfm(Theirs(stub), cls=up.fm.BASECFM)
 
 
 def m1a_inputs(batch: int):
@@ -446,7 +451,7 @@ def m1a_loss_outputs(cfm, call, stub, batch: int) -> dict:
         torch.manual_seed(s)
         losses, values = call(cfm, x1, mask, xp, tp, ls, spks)
         out[f"{s}/rng"] = torch.get_rng_state()
-        assert list(losses) == ["sfm_loss", "mu_loss", "t_loss", "sigma_loss"] or set(losses) == set(UP_LOSS.values())
+        assert set(losses) == set(UP_LOSS.values())
         total = losses["sfm_loss"] + losses["mu_loss"] + losses["t_loss"] + losses["sigma_loss"]
         total.backward()
         out |= {f"{s}/loss/{k}": v.detach() for k, v in losses.items()}
@@ -469,10 +474,9 @@ def _to_upstream(name: str) -> str:
 
 def _to_ours(name: str) -> str:
     """Upstream's parameter name as this fork's (``proj_align`` is ``proj_m``), with or without ``encoder.``."""
-    for prefix in ("encoder.proj_align.", "proj_align."):
-        if name.startswith(prefix):
-            return name.replace("proj_align.", "proj_m.", 1)
-    return name
+    return (
+        name.replace("proj_align.", "proj_m.", 1) if name.startswith(("encoder.proj_align.", "proj_align.")) else name
+    )
 
 
 def text_encoders(up):
@@ -813,9 +817,7 @@ class Field(torch.nn.Module):
 
 
 def _field_cfm(y=None):
-    cfm = BASECFM(n_feats=80, cfm_params=_cfm_params(), n_spks=1, spk_emb_dim=64)
-    cfm.estimator = Field(y)
-    return cfm
+    return _cfm(Field(y), n_spks=1)
 
 
 @pytest.mark.parametrize(("c", "s"), [(0.4, 0.3), (0.9, 0.3)], ids=["no-clamp", "clamp"])
@@ -879,17 +881,25 @@ def test_m1b_delta_clamps_exactly_when_the_scaled_sum_exceeds_one():
 
 def _synth(model, b, *, item="m1c-item", alpha=None, generator=None):
     gen = torch.Generator().manual_seed(item_seed(SAMPLING_SEED, item)) if generator is None else generator
-    extra = {} if alpha is None else {"alpha": alpha}
-    out = model.synthesise(
-        b["x"], b["x_lengths"], n_timesteps=4, temperature=0.667, spks=b["spks"], generator=gen, **extra
+    return model.synthesise(
+        b["x"], b["x_lengths"], n_timesteps=4, temperature=0.667, spks=b["spks"], generator=gen, alpha=alpha
     )
-    return out
 
 
 def _synth_named(out) -> dict:
     named = {k: v for k, v in out.items() if k not in ("rtf", "sfm")}
     named |= {f"sfm/{k}": v for k, v in out.get("sfm", {}).items() if isinstance(v, torch.Tensor)}
     return named
+
+
+def _run_self(*argv: str) -> str:
+    """This file's script mode ``argv`` in a fresh process; its last stdout line."""
+    env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
+    res = subprocess.run(
+        [sys.executable, str(Path(__file__)), *argv], cwd=ROOT, env=env, capture_output=True, text=True, timeout=900
+    )
+    assert res.returncode == 0, res.stderr[-3000:]
+    return res.stdout.strip().splitlines()[-1]
 
 
 def m1c_digest(arm: str) -> str:
@@ -903,13 +913,7 @@ def m1c_digest(arm: str) -> str:
 def test_m1c_same_item_seed_same_mel_in_and_across_processes(arm):
     first, second = m1c_digest(arm), m1c_digest(arm)
     assert first == second
-    env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
-    res = subprocess.run(
-        [sys.executable, str(Path(__file__)), "m1c", arm], cwd=ROOT, env=env, capture_output=True, text=True,
-        timeout=900,
-    )  # fmt: skip
-    assert res.returncode == 0, res.stderr[-3000:]
-    assert res.stdout.strip().splitlines()[-1] == first
+    assert _run_self("m1c", arm) == first
 
 
 @pytest.mark.parametrize("arm", list(M1_ARMS))
@@ -939,9 +943,8 @@ def test_m1c_noise_is_the_item_seed_stream_and_the_global_rng_is_untouched(arm, 
     out = _synth(model, b, alpha=2.5 if M1_ARMS[arm] == "sfm" else None)
     assert torch.equal(before, torch.get_rng_state())
     assert len(seen) == 1
-    shape = (3, 80, out["attn"].shape[-1])  # the decoder runs on the padded length
-    shape = seen[0].shape if seen[0].shape[-1] >= shape[-1] else shape
-    expected = torch.randn(shape, generator=torch.Generator().manual_seed(item_seed(SAMPLING_SEED, "m1c-item")))
+    assert seen[0].shape[:2] == (3, 80) and seen[0].shape[-1] >= out["attn"].shape[-1]  # the padded length
+    expected = torch.randn(seen[0].shape, generator=torch.Generator().manual_seed(item_seed(SAMPLING_SEED, "m1c-item")))
     assert torch.equal(seen[0], expected * 0.667)
 
 
@@ -971,8 +974,6 @@ def test_m1c_m1_synthesis_needs_a_generator_and_alpha_is_m1s():
 
 def test_alpha_must_be_finite_and_at_least_one():
     """Review nit 2b: NaN and inf passed ``alpha < 1`` / ``float(alpha) >= 1``; every entry now refuses them."""
-    from matcha.models.components.flow_matching import check_sfm_alpha
-
     assert check_sfm_alpha(1) == 1.0 and check_sfm_alpha(2.5) == 2.5
     for bad in (float("nan"), float("inf"), float("-inf"), 0.5, 0, -1, True, "2", None):
         with pytest.raises(ValueError, match="finite alpha >= 1"):
@@ -1002,13 +1003,7 @@ def test_legacy_synthesis_entry_points_refuse_m1():
     app = (ROOT / "matcha" / "app.py").read_text()  # importing app.py starts Gradio and loads checkpoints
     body = app[app.index("def synthesise_mel(") :]
     assert body.index('model.refuse_m1("matcha.app.synthesise_mel")') < body.index("model.synthesise(")
-    env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
-    res = subprocess.run(
-        [sys.executable, str(Path(__file__)), "legacy-refusals"], cwd=ROOT, env=env, capture_output=True, text=True,
-        timeout=900,
-    )  # fmt: skip
-    assert res.returncode == 0, res.stderr[-3000:]
-    assert json.loads(res.stdout.strip().splitlines()[-1]) == {
+    assert json.loads(_run_self("legacy-refusals")) == {
         "round3_m1": "matcha.onnx.export.get_exportable_module: an M1",
         "round3_m1_abl": "ok",
         "round1_spk": "ok",
@@ -1112,20 +1107,24 @@ def _grads(model, loss) -> set:
     return {n for n, g in zip(params, grads, strict=True) if g is not None and g.any()}
 
 
+@contextlib.contextmanager
 def _mu_slot_spy(model):
+    """Records what the decoder's estimator gets in its mu slot (its third argument), per call."""
     seen = []
     handle = model.decoder.estimator.register_forward_pre_hook(lambda m, args: seen.append(args[2].detach().clone()))
-    return seen, handle
+    try:
+        yield seen
+    finally:
+        handle.remove()
 
 
 def test_routing_m1(monkeypatch):
     _, model, _ = build_arm("round3_m1")
     model.train()
     smooth = _spy_smooth(model, monkeypatch)
-    mu_slot, handle = _mu_slot_spy(model)
-    torch.manual_seed(5)
-    losses, stats = model.get_losses_and_stats(_train_batch())
-    handle.remove()
+    with _mu_slot_spy(model) as mu_slot:
+        torch.manual_seed(5)
+        losses, stats = model.get_losses_and_stats(_train_batch())
     assert list(losses) == LOSS_KEYS["sfm"] and set(stats) == STAT_KEYS["sfm"]
     assert len(mu_slot) == 1 and not mu_slot[0].any() and mu_slot[0].shape == smooth[0][1].shape  # zeros
     g = {k: _grads(model, v) for k, v in losses.items()}
@@ -1145,9 +1144,8 @@ def test_routing_m1(monkeypatch):
     assert g_t[0].any() and g_t[1].any() and not g_t[2:].any()
     # synthesis: zeros in the mu slot at every step
     model.eval()
-    mu_slot, handle = _mu_slot_spy(model)
-    _synth(model, batch_for("round1_spk"), alpha=2.5)
-    handle.remove()
+    with _mu_slot_spy(model) as mu_slot:
+        _synth(model, batch_for("round1_spk"), alpha=2.5)
     assert len(mu_slot) == 4 and not any(m.any() for m in mu_slot)
 
 
@@ -1155,10 +1153,9 @@ def test_routing_m1_abl(monkeypatch):
     _, model, _ = build_arm("round3_m1_abl")
     model.train()
     smooth = _spy_smooth(model, monkeypatch)
-    mu_slot, handle = _mu_slot_spy(model)
-    torch.manual_seed(5)
-    losses = model.get_losses(_train_batch())
-    handle.remove()
+    with _mu_slot_spy(model) as mu_slot:
+        torch.manual_seed(5)
+        losses = model.get_losses(_train_batch())
     assert len(mu_slot) == 1 and torch.equal(mu_slot[0], smooth[0][1])  # the head's X_h
     total = sum(losses.values())
     params = dict(model.named_parameters())
@@ -1167,9 +1164,8 @@ def test_routing_m1_abl(monkeypatch):
     assert gw[2:].any() and gb[2:].any()
     model.eval()
     smooth.clear()
-    mu_slot, handle = _mu_slot_spy(model)
-    _synth(model, batch_for("round1_spk"))
-    handle.remove()
+    with _mu_slot_spy(model) as mu_slot:
+        _synth(model, batch_for("round1_spk"))
     assert len(mu_slot) == 4 and all(torch.equal(m, smooth[0][1]) for m in mu_slot)
 
 
@@ -1180,20 +1176,12 @@ def test_training_step_sums_and_logs_exactly_the_arms_keys(arm):
     c, model, _ = build_arm(arm)
     model.train()
     torch.manual_seed(5)
-    loss, logs = MatchaAdapter(c, speakers=None if c.model.n_spks == 1 else _speakers()).training_step(
-        model, _train_batch()
-    )
+    loss, logs = MatchaAdapter(c, speakers=speakers(c.model.n_spks)).training_step(model, _train_batch())
     mode = M1_ARMS[arm]
     assert set(logs) == set(LOSS_KEYS[mode]) | STAT_KEYS[mode]
     assert torch.equal(loss, sum(logs[k] for k in LOSS_KEYS[mode]))
     assert all(not logs[k].requires_grad for k in STAT_KEYS[mode])
     assert list(model.get_losses(_train_batch())) == LOSS_KEYS[mode]
-
-
-def _speakers():
-    from _m1_probe import speakers
-
-    return speakers(16)
 
 
 # === Engine path ===================================================================================================
@@ -1234,10 +1222,10 @@ def test_m1_trains_through_the_engine_and_synthesises(m1_exports, arm):
     ``test_m1_check_backend_passes_without_the_clamp`` and ``test_m1_clamped_head_is_seed_independent`` (THESIS
     ruling, research/35 §5.2)."""
     from accelerate.utils import set_seed
+
     from matcha.adapter import MatchaAdapter
     from matcha.backend import MatchaBackend
     from matcha.engine_config import MatchaRunConfig
-
     from ro_tts_infer.contracts import SamplingSpec, SynthItem
     from ro_tts_infer.export import read_export
     from ro_tts_infer.testing import TEXTS, check_backend
@@ -1270,19 +1258,16 @@ def test_m1_trains_through_the_engine_and_synthesises(m1_exports, arm):
         assert summary["items"] == 3 and all(n > 0 for n in summary["frames"].values())
         with pytest.raises(ValueError, match="sfm_alpha"):
             MatchaBackend(sfm_alpha=2.5).load(path, device="cpu", dtype="float32")
-        backend = MatchaBackend()
-        backend.load(path, device="cpu", dtype="float32")
+        backend = _loaded(path)
         _mel(backend, item, sampling)
         assert backend.sfm_metadata == {}
         return
-    missing = MatchaBackend()  # no SamplingSpec.alpha in ro_tts_infer yet, and no sfm_alpha: refused, no default
-    missing.load(path, device="cpu", dtype="float32")
+    missing = _loaded(path)  # no SamplingSpec.alpha in ro_tts_infer yet, and no sfm_alpha: refused, no default
     with pytest.raises(ValueError, match="needs its alpha"):
         _mel(missing, item, sampling)
     mels, metas = {}, {}
     for alpha in (1.0, 2.5):
-        backend = MatchaBackend(sfm_alpha=alpha)
-        backend.load(path, device="cpu", dtype="float32")
+        backend = _loaded(path, sfm_alpha=alpha)
         torch.manual_seed(99)
         before = torch.get_rng_state()
         mels[alpha] = _mel(backend, item, sampling)
@@ -1299,6 +1284,15 @@ def test_m1_trains_through_the_engine_and_synthesises(m1_exports, arm):
         assert math.isclose(metas[1.0]["t_tilde"], metas[2.5]["t_tilde"], rel_tol=1e-6)
     else:
         assert not (mels[1.0].shape == mels[2.5].shape and (mels[1.0] == mels[2.5]).all())
+
+
+def _loaded(path: Path, **kwargs):
+    """A ``MatchaBackend(**kwargs)`` with ``path`` loaded on the CPU in fp32."""
+    from matcha.backend import MatchaBackend
+
+    backend = MatchaBackend(**kwargs)
+    backend.load(path, device="cpu", dtype="float32")
+    return backend
 
 
 def _sampling_with_alpha():
@@ -1335,7 +1329,6 @@ def test_m1_check_backend_passes_without_the_clamp(m1_exports, tmp_path):
     (t_hat 0.2, sigma2_hat 0.01: 0.1 + 0.2 (1 - sigma_min) < 1 at alpha 1, so Delta = 1) passes ``check_backend`` in
     full, the seed dependence included, with alpha passed explicitly (``MatchaBackend(sfm_alpha=1.0)``)."""
     from matcha.backend import MatchaBackend
-
     from ro_tts_infer.testing import check_backend
 
     path = set_head(m1_exports("round3_m1"), tmp_path / "unclamped.pt", t_hat=0.2, sigma2_hat=0.01)
@@ -1382,8 +1375,8 @@ def test_m1_clamped_head_is_seed_independent(m1_exports, tmp_path, monkeypatch):
     least one such item); where it is not, the seed reaches the mel only through that residue (reported, no
     tolerance). A deviation from "seed-independent" in fp32, reported to CONTRACT; upstream's maths is unchanged."""
     import numpy as np
-    from matcha.backend import MatchaBackend
 
+    from matcha.backend import MatchaBackend
     from ro_tts_infer.contracts import SamplingSpec, SynthItem
     from ro_tts_infer.export import read_export
     from ro_tts_infer.testing import TEXTS
@@ -1425,9 +1418,9 @@ def clamp_seed_report(root: Path) -> dict:
     """``python tests/test_m1.py clamp-seed <dir>``: for the two clamped heads of the test above, per item the noise
     coefficient and the largest absolute difference between the seed-7 and seed-8 mels (informational)."""
     import numpy as np
-    from matcha.backend import MatchaBackend
     from test_backend import N_SPK, make_export
 
+    from matcha.backend import MatchaBackend
     from ro_tts_infer.contracts import SamplingSpec, SynthItem
     from ro_tts_infer.export import read_export
     from ro_tts_infer.testing import TEXTS
@@ -1458,7 +1451,6 @@ def test_m1_backend_alpha_sources_and_metadata(m1_exports, tmp_path):
     too; a re-synthesis at another alpha (or seed) keeps both records (keys (item_id, seed, alpha)); a new ``load``
     clears them. alpha must be finite and >= 1 at every entry (NaN, inf, below 1 refused)."""
     from matcha.backend import MatchaBackend
-
     from ro_tts_infer.contracts import SamplingSpec, SynthItem
     from ro_tts_infer.export import read_export
     from ro_tts_infer.testing import TEXTS
@@ -1467,8 +1459,7 @@ def test_m1_backend_alpha_sources_and_metadata(m1_exports, tmp_path):
     code = sorted(read_export(path).speaker_ids)[0]
     item = SynthItem("rotts-0001", TEXTS[1], speaker=code)
     spec = _sampling_with_alpha()
-    backend = MatchaBackend()
-    backend.load(path, device="cpu", dtype="float32")
+    backend = _loaded(path)
     with pytest.raises(ValueError, match="needs its alpha"):
         _mel(backend, item, spec(seed=7, nfe=4, temperature=0.667))
     mels = {alpha: _mel(backend, item, spec(seed=7, nfe=4, temperature=0.667, alpha=alpha)) for alpha in (1.0, 2.5)}
@@ -1482,8 +1473,7 @@ def test_m1_backend_alpha_sources_and_metadata(m1_exports, tmp_path):
     for bad in (float("nan"), float("inf"), 0.5):
         with pytest.raises(ValueError, match="finite alpha >= 1"):
             _mel(backend, item, spec(seed=7, nfe=4, temperature=0.667, alpha=bad))
-    pinned = MatchaBackend(sfm_alpha=1.0)
-    pinned.load(path, device="cpu", dtype="float32")
+    pinned = _loaded(path, sfm_alpha=1.0)
     same = _mel(pinned, item, SamplingSpec(seed=7, nfe=4, temperature=0.667))
     assert same.shape == mels[1.0].shape and (same == mels[1.0]).all()
     with pytest.raises(ValueError, match="!= MatchaBackend"):
@@ -1575,9 +1565,13 @@ def test_model_refusals():
     b = _train_batch()
     with pytest.raises(ValueError, match="out_size"):
         model(b["x"], b["x_lengths"], b["y"], b["y_lengths"], spks=b["spks"], out_size=16)
-    _, spk, _ = build_arm("round1_spk")
-    with pytest.raises(ValueError, match="get_losses_and_stats is M1's"):
-        spk.get_losses_and_stats(b)
+    _, spk, _ = build_arm("round1_spk")  # get_losses_and_stats on another arm: its base losses and no statistics
+    torch.manual_seed(5)
+    losses, stats = spk.get_losses_and_stats(b)
+    torch.manual_seed(5)
+    base = super(type(spk), spk).get_losses(b)
+    assert stats == {} and list(losses) == ["dur_loss", "prior_loss", "diff_loss"] == list(base)
+    assert all(torch.equal(losses[k], base[k]) for k in losses)
 
 
 # === Precision (kernel-numerics-verifier, CPU part) ================================================================
@@ -1592,8 +1586,7 @@ class Elementwise(torch.nn.Module):
 
 
 def test_island_is_fp32_under_autocast():
-    cfm = BASECFM(n_feats=80, cfm_params=_cfm_params(), n_spks=1, spk_emb_dim=64)
-    cfm.estimator = Elementwise()
+    cfm = _cfm(Elementwise(), n_spks=1)
     x1, mask, xp, tp, ls, _ = m1a_inputs(3)
     low = [v.bfloat16() for v in (x1, xp, tp, ls)]
     torch.manual_seed(5)
@@ -1618,8 +1611,7 @@ def _numerics() -> dict:
     bfloat16) and the golden (every op in fp64). The noise and t are drawn in fp32 from the same seed in all three
     and cast (``_ops_in``), so only the arithmetic differs. Gate (declared before running): target_err <= 2 ref_err +
     floor, floor = fp32 rounding of the golden; valid only when ref_err / max(|golden|, floor) <= 10 %."""
-    cfm = BASECFM(n_feats=80, cfm_params=_cfm_params(), n_spks=1, spk_emb_dim=64)
-    cfm.estimator = Elementwise()
+    cfm = _cfm(Elementwise(), n_spks=1)
     x1, mask, xp, tp, ls, _ = m1a_inputs(3)
     low = [v.bfloat16() for v in (x1, xp, tp, ls)]
     results = {}

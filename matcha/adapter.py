@@ -57,19 +57,22 @@ DP_STRESS_SEED_SALT = "ro-tts/s5/dp_stress"
 M1_INIT_SEED_SALT = "ro-tts/m1/sfm"
 
 
+def _derived_seed(salt: str, seed: int) -> int:
+    """The first 8 bytes of sha256("<salt>/<seed>"), big-endian, as a 63-bit integer."""
+    return int.from_bytes(hashlib.sha256(f"{salt}/{seed}".encode()).digest()[:8], "big") >> 1
+
+
 def dp_stress_seed(seed: int) -> int:
     """S5: the seed of the duration-predictor stress embedding, derived from the run seed (the same rule in both
     forks): the first 8 bytes of sha256("ro-tts/s5/dp_stress/<seed>"), big-endian, as a 63-bit integer."""
-    digest = hashlib.sha256(f"{DP_STRESS_SEED_SALT}/{seed}".encode()).digest()
-    return int.from_bytes(digest[:8], "big") >> 1
+    return _derived_seed(DP_STRESS_SEED_SALT, seed)
 
 
 def m1_init_seed(seed: int) -> int:
     """M1 / M1-abl: the init seed of the SFM heads (``proj_mu``, ``proj_sfm``), derived from the run seed by
     ``dp_stress_seed``'s rule with another salt: the first 8 bytes of sha256("ro-tts/m1/sfm/<seed>"), big-endian, as a
     63-bit integer. Both arms share it, so their heads are bitwise equal at the same seed (M1 brief §3.2)."""
-    digest = hashlib.sha256(f"{M1_INIT_SEED_SALT}/{seed}".encode()).digest()
-    return int.from_bytes(digest[:8], "big") >> 1
+    return _derived_seed(M1_INIT_SEED_SALT, seed)
 
 
 def check_base(cfg: MatchaRunConfig, state: dict) -> SpeakerMap | None:
@@ -211,11 +214,8 @@ class MatchaAdapter(TrainAdapter):
         }
 
     def training_step(self, model: torch.nn.Module, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
-        if self.cfg.model.sfm is not None:  # M1 / M1-abl: the losses are summed, the sfm/* statistics only logged
-            losses, stats = model.get_losses_and_stats(batch)
-            return sum(losses.values()), losses | stats
-        losses = model.get_losses(batch)
-        return sum(losses.values()), losses  # exactly BaseLightningClass.training_step's total
+        losses, stats = model.get_losses_and_stats(batch)  # M1's sfm/* statistics are logged, never summed
+        return sum(losses.values()), losses | stats  # exactly BaseLightningClass.training_step's total
 
     def validate(self, model: torch.nn.Module, step: int) -> dict[str, float] | None:
         if self.val_loader is None:
