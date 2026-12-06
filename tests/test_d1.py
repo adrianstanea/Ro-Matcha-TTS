@@ -673,6 +673,20 @@ def test_head_constructor_refusals():
         build_duration_fm(-1, **good)
 
 
+@pytest.mark.parametrize("arm", ["round3_d1", "round3_d1_s5", "round1_spk"])
+def test_d1_refuses_more_than_one_process(arm, monkeypatch):
+    """THESIS condition 1c: D1 trains in one process (proj_w gets no gradient, which DDP rejects). A world size above 1
+    (torchrun / accelerate launch set WORLD_SIZE) refuses the D1 build; every other arm builds as before."""
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    if arm == "round1_spk":
+        assert build_arm(arm)[1].dur_fm is None
+        return
+    with pytest.raises(RuntimeError, match="one process"):
+        build_arm(arm, *S5_EXTRA.get(arm, []))
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    assert build_arm(arm, *S5_EXTRA.get(arm, []))[1].dur_fm is not None
+
+
 def test_model_without_the_adapters_seed_is_refused():
     """The configs carry no seed key (MatchaAdapter.build_model adds d1_init_seed): building MatchaTTS from the model
     config directly names that, rather than failing with a bare KeyError."""

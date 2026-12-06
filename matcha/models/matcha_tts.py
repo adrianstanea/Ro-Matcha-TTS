@@ -1,5 +1,6 @@
 import datetime as dt
 import math
+import os
 import random
 
 import torch
@@ -24,6 +25,17 @@ log = utils.get_pylogger(__name__)
 def _proj_w_unused_under_d1(module, args):
     """D1 (THESIS sign-off condition 1b): ``proj_w`` stays built under D1 but is never called; a call raises."""
     raise RuntimeError("D1: the deterministic duration predictor proj_w must not be called (the D1 head replaces it)")
+
+
+def _refuse_multi_process_under_d1():
+    """D1 (THESIS sign-off condition 1c, D1 brief §3.2): training is one process. ``proj_w`` stays built and gets no
+    gradient, which DDP would reject (or need ``find_unused_parameters``, which nobody chose): stop instead, so that
+    THESIS is asked first. ``WORLD_SIZE`` is what ``torchrun`` and ``accelerate launch`` set."""
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        world = max(world, torch.distributed.get_world_size())
+    if world > 1:
+        raise RuntimeError(f"D1 trains in one process (D1 brief §3.2, THESIS condition 1c); world size is {world}")
 
 
 def mas_log_prior(mu_x, y, n_feats):
@@ -128,6 +140,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         # (gate D0b). proj_w stays built (same init draws) but is never called: a forward pre-hook raises.
         self.dur_fm = None
         if duration_predictor is not None:
+            _refuse_multi_process_under_d1()
             dp = dict(duration_predictor)
             if dp.pop("name", None) != "flow_matching":
                 raise ValueError(f"duration_predictor {duration_predictor}: name must be flow_matching")
