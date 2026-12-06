@@ -87,8 +87,8 @@ def check_params(in_channels, filter_channels, kernel_size, p_dropout, sigma_min
             raise ValueError(f"{name} must be a positive int, got {value!r}")
     if kernel_size % 2 != 1:
         raise ValueError(f"kernel_size must be odd (same-length convolution), got {kernel_size}")
-    if filter_channels % 2 != 0:
-        raise ValueError(f"filter_channels must be even (SinusoidalPosEmb), got {filter_channels}")
+    if filter_channels % 2 != 0 or filter_channels < 4:  # SinusoidalPosEmb divides by filter_channels // 2 - 1
+        raise ValueError(f"filter_channels must be even and >= 4 (SinusoidalPosEmb), got {filter_channels}")
     if isinstance(n_timesteps, bool) or not isinstance(n_timesteps, int) or n_timesteps < 1:
         raise ValueError(f"n_timesteps must be an int >= 1, got {n_timesteps!r}")
     if not temperature > 0:

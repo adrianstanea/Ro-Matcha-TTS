@@ -38,9 +38,9 @@ signed after it (research/35 §4.1) and is the last gate below.
 - **Config.** round3_d1 is round1_spk except arm, round, run name, tags and the ``duration_predictor`` block (and
   round3_d1_s5 is round2_s5 except the same); the block enters the resolved config and the identity. Refused: the
   block on another arm, a D1 arm without it, ``name`` other than flow_matching, ``n_timesteps`` < 1 or not an int,
-  ``temperature`` <= 0, ``sigma_min`` outside (0, 1), an even ``kernel_size``, an odd ``filter_channels``,
-  ``p_dropout`` 1, a ``seed`` key, word features with D1. ``d1_init_seed`` is sha256("ro-tts/d1/dur_fm/<seed>")'s first
-  8 bytes, big-endian, >> 1.
+  ``temperature`` <= 0, ``sigma_min`` outside (0, 1), an even ``kernel_size``, an odd ``filter_channels`` or one
+  below 4, ``p_dropout`` 1, a ``seed`` key, word features with D1. ``d1_init_seed`` is
+  sha256("ro-tts/d1/dur_fm/<seed>")'s first 8 bytes, big-endian, >> 1.
 - **Training path (THESIS ruling, research/35 §4.1, collab/thesis 06dc82b: no in-loss detach).** Under D1
   ``dur_loss`` is the head's CFM loss; on a D1 step it reaches every ``dur_fm.`` parameter and nothing outside the head
   (no ``proj_w``, encoder, speaker-embedding or decoder parameter). On a D1+S5 step it reaches the head and S5's
@@ -650,6 +650,7 @@ def test_d1_init_seed():
         ("round3_d1", ["model.duration_predictor.sigma_min=1"], "sigma_min"),
         ("round3_d1", ["model.duration_predictor.kernel_size=4"], "odd"),
         ("round3_d1", ["model.duration_predictor.filter_channels=255"], "even"),
+        ("round3_d1", ["model.duration_predictor.filter_channels=2"], ">= 4"),
         ("round3_d1", ["model.duration_predictor.p_dropout=1.0"], "p_dropout"),
         ("round3_d1", ["+model.duration_predictor.seed=1"], "seed"),
         ("round3_d1", ["model.word_features.dim=768", WORD_DATA], r"H3\.1 B1, D1"),
@@ -664,7 +665,8 @@ def test_config_refusals(arm, overrides, match):
 def test_head_constructor_refusals():
     good = {"in_channels": 8, **D1A_PARAMS, **D1A_PINNED}
     for bad in ({"n_timesteps": 0}, {"n_timesteps": 2.0}, {"temperature": 0.0}, {"sigma_min": 1.0},
-                {"kernel_size": 2}, {"filter_channels": 7}, {"p_dropout": 1.0}, {"in_channels": 0}):  # fmt: skip
+                {"kernel_size": 2}, {"filter_channels": 7}, {"filter_channels": 2}, {"p_dropout": 1.0},
+                {"in_channels": 0}):  # fmt: skip
         with pytest.raises(ValueError):
             FlowMatchingDurationPrediction(**(good | bad))
     with pytest.raises(ValueError, match="seed"):

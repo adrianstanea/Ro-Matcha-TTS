@@ -232,8 +232,8 @@ def _odd(value: int) -> int:
 
 
 def _even(value: int) -> int:
-    if value % 2 != 0:
-        raise ValueError(f"filter_channels must be even (the sinusoidal time embedding), got {value}")
+    if value % 2 != 0 or value < 4:  # SinusoidalPosEmb divides by filter_channels // 2 - 1
+        raise ValueError(f"filter_channels must be even and >= 4 (the sinusoidal time embedding), got {value}")
     return value
 
 
