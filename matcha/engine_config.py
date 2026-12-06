@@ -237,9 +237,9 @@ class SFMModel(_Strict):
     (round3_m1), ``abl`` its ablated control M1-abl (round3_m1_abl: the same modules, the head's X_h as the CFM
     condition, no SFM losses, no alpha). The last ``smoothing_layers`` encoder layers run at frame rate (upstream: 1,
     the only value implemented); the head ``proj_sfm`` is a ``DurationPredictor(hidden, head_filter_channels,
-    head_kernel_size, head_p_dropout, out_channels=n_feats + 2)``. Its inits, and ``proj_mu``'s, come from a seed derived
-    from the run seed (``matcha.adapter.m1_init_seed``), which the adapter adds: the config has no seed key. sigma_min
-    is ``model.cfm.sigma_min``."""
+    head_kernel_size, head_p_dropout, out_channels=n_feats + 2)``. Its inits, and ``proj_mu``'s, come from a seed
+    derived from the run seed (``matcha.adapter.m1_init_seed``), which the adapter adds: the config has no seed key.
+    sigma_min is ``model.cfm.sigma_min``."""
 
     mode: Literal["sfm", "abl"]
     smoothing_layers: Literal[1]

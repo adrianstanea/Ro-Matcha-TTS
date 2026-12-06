@@ -488,7 +488,9 @@ class TextEncoder(nn.Module):
         if self.stress_emb is not None or self.dp_stress_emb is not None or self.word_dim > 0:
             raise ValueError("M1 (SFM) is built on R1-spk only: no stress ids, no dp_stress, no word features")
         hidden = self.n_channels + (self.spk_emb_dim if self.n_spks > 1 else 0)
-        self.proj_mu, self.proj_sfm = build_sfm_heads(seed, hidden, self.n_feats, filter_channels, kernel_size, p_dropout)
+        self.proj_mu, self.proj_sfm = build_sfm_heads(
+            seed, hidden, self.n_feats, filter_channels, kernel_size, p_dropout
+        )
         self.smoothing_layers = smoothing_layers
 
     def forward_smooth(self, h, y_mask):
@@ -496,8 +498,8 @@ class TextEncoder(nn.Module):
 
         h: the phone-rate encoder output upsampled by the alignment, (B, hidden, T_mel); y_mask: (B, 1, T_mel).
         Returns (X_g, X_h, t_hat, log_sigma2_hat): the coarse mel ``proj_mu(h6) * y_mask`` (B, n_feats, T_mel); the
-        head's mel rows (B, n_feats, T_mel), rows 2.. of ``proj_sfm``; the frame mean of the sigmoid of its row 0 and the
-        frame mean of its row 1, each (B, 1, 1). The two frame means are an fp32 island (autocast off, ``.float()``;
+        head's mel rows (B, n_feats, T_mel), rows 2.. of ``proj_sfm``; the frame mean of the sigmoid of its row 0 and
+        the frame mean of its row 1, each (B, 1, 1). The two frame means are an fp32 island (autocast off, ``.float()``;
         brief §3.3); in fp32 the ops and values are upstream's."""
         n = self.encoder.n_layers
         h = self.encoder(h, y_mask, layers=range(n - self.smoothing_layers, n))
