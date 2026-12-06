@@ -116,7 +116,8 @@ def test_ii_head_is_fp32_under_autocast_and_grad_scaler(arm):
     seen = []
 
     def spy(module, args, out):
-        seen.append(([a.dtype for a in args], out.dtype, torch.is_autocast_enabled(DEVICE)))
+        # (x, mask, condition, t, extra): extra is None under D1 and S5's stress channels under D1+S5 (ruling B)
+        seen.append(([a.dtype for a in args if a is not None], out.dtype, torch.is_autocast_enabled(DEVICE)))
 
     captured = {}
     original = model.dur_fm.compute_loss
@@ -138,7 +139,9 @@ def test_ii_head_is_fp32_under_autocast_and_grad_scaler(arm):
     with torch.autocast(DEVICE, dtype=AMP_DTYPE):
         probe = torch.nn.functional.conv1d(torch.ones(1, 2, 3, device=DEVICE), torch.ones(1, 2, 1, device=DEVICE))
     assert probe.dtype == AMP_DTYPE
-    assert seen and all(ins == [torch.float32] * 4 and out == torch.float32 and not on for ins, out, on in seen), seen
+    n_in = 5 if arm == "round3_d1_s5" else 4
+    fp32_in = [torch.float32] * n_in
+    assert seen and all(ins == fp32_in and out == torch.float32 and not on for ins, out, on in seen), seen
     assert dur.dtype == torch.float32
     # the fp32 island: the same loss outside autocast, from the same inputs and RNG state
     with torch.random.fork_rng(devices=[] if DEVICE == "cpu" else [torch.cuda.current_device()]):

@@ -15,7 +15,9 @@ signed after it (research/35 §4.1) and is the last gate below.
 - **D0b, under D1 nothing outside the head moves** (THESIS condition 1a). With D1 on, every non-head ``state_dict``
   entry at init (names, order, dtypes, bytes) and the global RNG state right after the build (CPU, and every CUDA
   device where present) are bitwise R1-spk's at the same seed; the same for D1+S5 against S5. The head's entries are
-  exactly the ``dur_fm.`` keys, at the end. Its init depends on the run seed (``d1_init_seed``). At step 0 the prior
+  exactly the ``dur_fm.`` keys, at the end. Its init depends on the run seed (``d1_init_seed``). Under D1+S5 (THESIS
+  ruling B, research/35 §4.2) the head at init is bitwise the D1 head at the same seed, plus
+  ``dur_fm.estimator.conv_1_extra`` (filter 256 x stress 64 x kernel 3), all zeros. At step 0 the prior
   loss is R1-spk's bit for bit (the encoder and its dropout draws come before the head's draws).
 - **D1a, port exactness.** Our ``FlowMatchingDurationPrediction`` against upstream shivammehta25/Matcha-TTS
   ``stoc_dur`` 4c35836's, loaded from ``matcha/models/components/duration_predictors.py`` of a ``git archive`` of that
@@ -23,9 +25,10 @@ signed after it (research/35 §4.1) and is the last gate below.
   state_dict (PyTorch's stock default inits, the brief's [U] item); with those weights and the same inputs and seeds,
   ``compute_loss`` (train and eval mode), every parameter gradient, the RNG state after it, and the NFE-10 /
   temperature-0.667 samples (upstream given ``n_timesteps=10, temperature=0.667`` explicitly and the global seed; ours a
-  ``torch.Generator`` with the same seed) are bitwise equal in fp32, for the R1-spk condition width (256) and the D1+S5
-  one (320), batch 3 (ragged) and batch 1 (``t.squeeze()`` to 0-d). ``D1A_SHA256`` pins those outputs, so the port
-  stays pinned to upstream's bits when the upstream file isn't at hand. The upstream file is found through
+  ``torch.Generator`` with the same seed) are bitwise equal in fp32, for the R1-spk condition width (256) and a
+  wider plain condition (320; before ruling B this was D1+S5's, whose head is now the 256-wide one plus a zero
+  ``conv_1_extra``), batch 3 (ragged) and batch 1 (``t.squeeze()`` to 0-d). ``D1A_SHA256`` pins those outputs, so
+  the port stays pinned to upstream's bits when the upstream file isn't at hand. The upstream file is found through
   ``D1_UPSTREAM_DP`` (a path) or ``git archive`` in this repository; neither present skips only the live comparison.
 - **D1c, determinism and noise isolation.** (i) The same ``item_seed`` gives bitwise-identical sampled log-durations
   and durations twice in one process and in a second process; another duration seed gives other durations, another
@@ -41,10 +44,12 @@ signed after it (research/35 §4.1) and is the last gate below.
   ``temperature`` <= 0, ``sigma_min`` outside (0, 1), an even ``kernel_size``, an odd ``filter_channels`` or one
   below 4, ``p_dropout`` 1, a ``seed`` key, word features with D1. ``d1_init_seed`` is
   sha256("ro-tts/d1/dur_fm/<seed>")'s first 8 bytes, big-endian, >> 1.
-- **Training path (THESIS ruling, research/35 §4.1, collab/thesis 06dc82b: no in-loss detach).** Under D1
-  ``dur_loss`` is the head's CFM loss; on a D1 step it reaches every ``dur_fm.`` parameter and nothing outside the head
-  (no ``proj_w``, encoder, speaker-embedding or decoder parameter). On a D1+S5 step it reaches the head and S5's
-  stress embedding (a non-zero gradient), and no encoder, speaker-embedding or decoder parameter. The prior and
+- **Training path (THESIS rulings, research/35 §4.1 no in-loss detach, §4.2 ruling B).** Under D1 ``dur_loss`` is
+  the head's CFM loss; on a D1 step it reaches every ``dur_fm.`` parameter and nothing outside the head (no
+  ``proj_w``, encoder, speaker-embedding or decoder parameter). On a D1+S5 step at init it reaches every head
+  parameter, ``conv_1_extra`` included (non-zero), and nothing else: S5's stress embedding gets exactly 0, because
+  ``conv_1_extra`` is zero. With ``conv_1_extra`` set to a fixed non-zero value, the stress embedding gets a non-zero
+  gradient from ``dur_loss``, and still no encoder, speaker-embedding or decoder parameter does. The prior and
   flow-matching losses never reach the head.
 - **D1b, the bimodal toy (THESIS final rule, research/35 §4.1, set after the declared dry run; ``scripts/d1b_toy.py``,
   budget unchanged: 4,000 steps, 4,096 samples, NFE 10, temperature 0.667).** For every seed 1-3: (a') the mass within
@@ -137,7 +142,7 @@ UPSTREAM_PATH = "matcha/models/components/duration_predictors.py"
 UPSTREAM_BLOB = "a660fae777a680a61e7d5474f2f6478c7ad79e9b"  # git rev-parse 4c35836:matcha/models/components/...
 D1A_PARAMS = {"filter_channels": 256, "kernel_size": 3, "p_dropout": 0.1, "sigma_min": 1e-4}
 D1A_PINNED = {"n_timesteps": 10, "temperature": 0.667}
-D1A_CASES = ((256, 3), (256, 1), (320, 3), (320, 1))  # (condition width, batch): R1-spk's x_dp, D1+S5's
+D1A_CASES = ((256, 3), (256, 1), (320, 3), (320, 1))  # (condition width, batch): R1-spk's x_dp, a wider one
 D1A_INIT_SEED = 20261206
 D1A_SEEDS = (11, 12)
 # computed by `python tests/test_d1.py d1a <upstream file>` (bitwise equality to upstream asserted first, every case)
@@ -150,6 +155,7 @@ D1A_SHA256 = {
 }
 
 D1_ARMS = (("round3_d1", "round1_spk"), ("round3_d1_s5", "round2_s5"))
+STRESS_EMB = "encoder.dp_stress_emb.weight"
 S5_EXTRA = {"round3_d1_s5": [LABELS], "round2_s5": []}  # the probe adds LABELS for round2_s5 itself
 SAMPLING_SEED = 7
 WORD_DATA = (
@@ -214,6 +220,19 @@ def test_d0b_head_init_follows_the_derived_seed():
     plain = FlowMatchingDurationPrediction(in_channels=256, n_timesteps=10, temperature=0.667, **D1A_PARAMS)
     for k, v in plain.state_dict().items():
         assert torch.equal(head[f"dur_fm.{k}"], v), k
+
+
+def test_d0b_d1_s5_head_is_the_d1_head_at_init():
+    """THESIS ruling B (research/35 §4.2): at the same seed the D1+S5 head is bitwise the D1 head, plus a zero
+    ``conv_1_extra``; S5's own parameters are bitwise S5's (test_d0b_nothing_outside_the_head_moves)."""
+    d1 = {k: v for k, v in build_arm("round3_d1")[1].state_dict().items() if k.startswith("dur_fm.")}
+    s5 = {k: v for k, v in build_arm("round3_d1_s5", *S5_EXTRA["round3_d1_s5"])[1].state_dict().items()
+          if k.startswith("dur_fm.")}  # fmt: skip
+    assert set(s5) - set(d1) == {"dur_fm.estimator.conv_1_extra"} and set(d1) <= set(s5)
+    for k, v in d1.items():
+        assert s5[k].dtype == v.dtype and torch.equal(s5[k], v), k
+    extra = s5["dur_fm.estimator.conv_1_extra"]
+    assert extra.shape == (256, 64, 3) and extra.dtype == torch.float32 and not extra.any()
 
 
 @pytest.mark.parametrize(("d1_arm", "base_arm"), D1_ARMS)
@@ -666,9 +685,16 @@ def test_head_constructor_refusals():
     good = {"in_channels": 8, **D1A_PARAMS, **D1A_PINNED}
     for bad in ({"n_timesteps": 0}, {"n_timesteps": 2.0}, {"temperature": 0.0}, {"sigma_min": 1.0},
                 {"kernel_size": 2}, {"filter_channels": 7}, {"filter_channels": 2}, {"p_dropout": 1.0},
-                {"in_channels": 0}):  # fmt: skip
+                {"in_channels": 0}, {"extra_channels": -1}, {"extra_channels": 2.0}):  # fmt: skip
         with pytest.raises(ValueError):
             FlowMatchingDurationPrediction(**(good | bad))
+    # D1+S5 (ruling B): the condition must carry the extra channels, and the estimator refuses a missing extra input
+    head = FlowMatchingDurationPrediction(**(good | {"extra_channels": 4}))
+    mask = torch.ones(2, 1, 5)
+    with pytest.raises(ValueError, match="condition"):
+        head.compute_loss(torch.zeros(2, 1, 5), torch.zeros(2, 8, 5), mask)
+    with pytest.raises(ValueError, match="extra input channels"):
+        head.estimator(torch.zeros(2, 1, 5), mask, torch.zeros(2, 8, 5), torch.zeros(2))
     with pytest.raises(ValueError, match="seed"):
         build_duration_fm(-1, **good)
 
@@ -721,13 +747,26 @@ def test_training_gradient_routing(arm):
     dur, prior, diff, _ = model(**batch_for("round2_s5" if "s5" in arm else "round1_spk"))
     from_dur, from_prior, from_diff = _grads(model, dur), _grads(model, prior), _grads(model, diff)
     head = {n for n, _ in model.named_parameters() if n.startswith("dur_fm.")}
-    stress = {"encoder.dp_stress_emb.weight"} if arm == "round3_d1_s5" else set()
-    assert stress <= {n for n, _ in model.named_parameters()}
-    # D1: every head parameter and nothing else (no proj_w, encoder, speaker embedding or decoder: x_dp is detached).
-    # D1+S5: the same plus S5's stress embedding, which trains from the D1 loss (no in-loss detach, research/35 §4.1).
-    assert from_dur == head | stress
-    assert not any(n.startswith(("decoder.", "spk_emb.", "encoder.proj_w.")) for n in from_dur)
+    # (i) at init: every head parameter and nothing else (no proj_w, encoder, speaker embedding or decoder: x_dp is
+    # detached). D1+S5: the head's zero conv_1_extra gets a non-zero gradient and S5's stress embedding exactly 0.
+    assert from_dur == head
+    assert not any(n.startswith(("decoder.", "spk_emb.", "encoder.")) for n in from_dur)
     assert not (from_prior | from_diff) & head
+    if arm != "round3_d1_s5":
+        assert "dur_fm.estimator.conv_1_extra" not in head
+        return
+    params = dict(model.named_parameters())
+    assert "dur_fm.estimator.conv_1_extra" in from_dur and not params["dur_fm.estimator.conv_1_extra"].any()
+    (g_emb,) = torch.autograd.grad(dur, [params[STRESS_EMB]], retain_graph=True, allow_unused=True)
+    assert g_emb is not None and not g_emb.any()  # in the graph (no in-loss detach), zero through the zero weights
+    # (ii) conv_1_extra at a fixed non-zero value: the stress embedding gets a non-zero gradient from dur_loss
+    # (research/35 §4.1, no in-loss detach), and still nothing else outside the head does
+    with torch.no_grad():
+        extra = params["dur_fm.estimator.conv_1_extra"]
+        extra.copy_(0.01 * torch.randn(extra.shape, generator=torch.Generator().manual_seed(7)))
+    torch.manual_seed(5)
+    dur2, _, _, _ = model(**batch_for("round2_s5"))
+    assert _grads(model, dur2) == head | {STRESS_EMB}
 
 
 @pytest.mark.slow

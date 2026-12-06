@@ -36,7 +36,13 @@ from matcha.models.components.text_encoder import LayerNorm
 class DurationPredictorNetworkWithTimeStep(nn.Module):
     """Similar architecture but with a time embedding support"""
 
-    def __init__(self, in_channels, filter_channels, kernel_size, p_dropout):
+    def __init__(self, in_channels, filter_channels, kernel_size, p_dropout, extra_channels=0):
+        """``extra_channels`` (D1+S5, THESIS ruling B, research/35 §4.2): S5's pattern
+        (``matcha.models.components.text_encoder.DurationPredictor``). The layers are built exactly as without them
+        (same shapes, same random draws), and the extra channels' first-layer weights are ``conv_1_extra``,
+        (filter_channels, extra_channels, kernel_size), zero and bias-free, created last with ``torch.zeros`` (no
+        random numbers). Its output is added to ``conv_1``'s before the ReLU, so at init the network is bitwise the
+        one without them. 0 (upstream, D1) creates nothing."""
         super().__init__()
         self.in_channels = in_channels
         self.filter_channels = filter_channels
@@ -55,14 +61,24 @@ class DurationPredictorNetworkWithTimeStep(nn.Module):
         self.conv_2 = torch.nn.Conv1d(filter_channels, filter_channels, kernel_size, padding=kernel_size // 2)
         self.norm_2 = LayerNorm(filter_channels)
         self.proj = torch.nn.Conv1d(filter_channels, 1, 1)
+        self.extra_channels = extra_channels
+        if extra_channels > 0:  # last, and no random numbers: every draw above is the plain network's
+            self.conv_1_extra = torch.nn.Parameter(torch.zeros(filter_channels, extra_channels, kernel_size))
 
-    def forward(self, x, x_mask, enc_outputs, t):
+    def forward(self, x, x_mask, enc_outputs, t, extra=None):
+        if (extra is None) != (self.extra_channels == 0):
+            raise ValueError(
+                f"this estimator takes {self.extra_channels} extra input channels; got "
+                f"{'none' if extra is None else tuple(extra.shape)}"
+            )
         t = self.time_embeddings(t)
         t = self.time_mlp(t).unsqueeze(-1)
 
         x = pack([x, enc_outputs], "b * t")[0]
 
         x = self.conv_1(x * x_mask)
+        if extra is not None:  # D1+S5: the stress channels, zero-initialised (ruling B)
+            x = x + F.conv1d(extra * x_mask, self.conv_1_extra, padding=self.conv_1.padding)
         x = torch.relu(x)
         x = x + t
         x = self.norm_1(x)
@@ -76,7 +92,9 @@ class DurationPredictorNetworkWithTimeStep(nn.Module):
         return x * x_mask
 
 
-def check_params(in_channels, filter_channels, kernel_size, p_dropout, sigma_min, n_timesteps, temperature):
+def check_params(  # pylint: disable=too-many-arguments
+    in_channels, filter_channels, kernel_size, p_dropout, sigma_min, n_timesteps, temperature, extra_channels=0
+):
     """The config validators of ``matcha.engine_config.DurationFMModel``, repeated for direct construction."""
     for name, value in (
         ("in_channels", in_channels),
@@ -85,6 +103,8 @@ def check_params(in_channels, filter_channels, kernel_size, p_dropout, sigma_min
     ):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{name} must be a positive int, got {value!r}")
+    if isinstance(extra_channels, bool) or not isinstance(extra_channels, int) or extra_channels < 0:
+        raise ValueError(f"extra_channels must be a non-negative int, got {extra_channels!r}")
     if kernel_size % 2 != 1:
         raise ValueError(f"kernel_size must be odd (same-length convolution), got {kernel_size}")
     if filter_channels % 2 != 0 or filter_channels < 4:  # SinusoidalPosEmb divides by filter_channels // 2 - 1
@@ -101,29 +121,53 @@ def check_params(in_channels, filter_channels, kernel_size, p_dropout, sigma_min
 
 class FlowMatchingDurationPrediction(nn.Module):
     """OT-CFM over per-token log-durations, conditioned on ``in_channels`` channels (D1: the encoder's detached
-    duration-predictor input ``x_dp``, speaker channels included, plus S5's stress embedding under D1+S5).
+    duration-predictor input ``x_dp``, speaker channels included), plus ``extra_channels`` more under D1+S5 (S5's
+    stress embedding, concatenated after them; THESIS ruling B, research/35 §4.2: they enter through the estimator's
+    zero-initialised ``conv_1_extra``, so at the same seed the D1+S5 head is bitwise the D1 head at init).
 
-    Shapes: condition ``enc_outputs`` (B, in_channels, T_text), ``mask`` (B, 1, T_text), log-durations (B, 1, T_text).
+    Shapes: condition ``enc_outputs`` (B, in_channels + extra_channels, T_text), ``mask`` (B, 1, T_text), log-durations
+    (B, 1, T_text).
     """
 
-    def __init__(self, in_channels, filter_channels, kernel_size, p_dropout, sigma_min, n_timesteps, temperature):
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        in_channels,
+        filter_channels,
+        kernel_size,
+        p_dropout,
+        sigma_min,
+        n_timesteps,
+        temperature,
+        extra_channels=0,
+    ):
         super().__init__()
-        check_params(in_channels, filter_channels, kernel_size, p_dropout, sigma_min, n_timesteps, temperature)
+        check_params(
+            in_channels, filter_channels, kernel_size, p_dropout, sigma_min, n_timesteps, temperature, extra_channels
+        )
         self.in_channels = in_channels
+        self.extra_channels = extra_channels
         self.estimator = DurationPredictorNetworkWithTimeStep(
             1 + in_channels,  # 1 for the durations and in_channels for the condition
             filter_channels,
             kernel_size,
             p_dropout,
+            extra_channels=extra_channels,
         )
         self.sigma_min = sigma_min
         self.n_timesteps = n_timesteps
         self.temperature = temperature
 
+    def _split(self, enc_outputs):
+        """(the condition, the extra stress channels or None): views of ``enc_outputs``."""
+        if self.extra_channels == 0:
+            return enc_outputs, None
+        return enc_outputs[:, : self.in_channels], enc_outputs[:, self.in_channels :]
+
     def _check_condition(self, enc_outputs):
-        if enc_outputs.dim() != 3 or enc_outputs.shape[1] != self.in_channels:
+        width = self.in_channels + self.extra_channels
+        if enc_outputs.dim() != 3 or enc_outputs.shape[1] != width:
             raise ValueError(
-                f"the D1 duration head takes a (B, {self.in_channels}, T_text) condition, got "
+                f"the D1 duration head takes a (B, {width}, T_text) condition, got "
                 f"{tuple(enc_outputs.shape)} (under D1+S5 the stress embedding must be part of it: stress ids are "
                 "required)"
             )
@@ -141,16 +185,17 @@ class FlowMatchingDurationPrediction(nn.Module):
             noise = torch.randn((b, 1, t), generator=generator, dtype=torch.float32, device="cpu")
             z = noise.to(enc_outputs.device) * self.temperature
             t_span = torch.linspace(0, 1, self.n_timesteps + 1, device=enc_outputs.device)
-            return self.solve_euler(z, t_span=t_span, enc_outputs=enc_outputs, mask=mask)
+            enc_outputs, extra = self._split(enc_outputs)
+            return self.solve_euler(z, t_span=t_span, enc_outputs=enc_outputs, mask=mask, extra=extra)
 
-    def solve_euler(self, x, t_span, enc_outputs, mask):
+    def solve_euler(self, x, t_span, enc_outputs, mask, extra=None):
         """Fixed Euler solver, upstream's loop; x (B, 1, T_text), t_span (n_timesteps + 1,)."""
         t, _, dt = t_span[0], t_span[-1], t_span[1] - t_span[0]
 
         sol = []
 
         for step in range(1, len(t_span)):
-            dphi_dt = self.estimator(x, mask, enc_outputs, t)
+            dphi_dt = self.estimator(x, mask, enc_outputs, t, extra)
 
             x = x + dt * dphi_dt
             t = t + dt
@@ -168,6 +213,7 @@ class FlowMatchingDurationPrediction(nn.Module):
             # no enc_outputs.detach() (upstream line 204; THESIS ruling, research/35 §4.1): the caller detaches x_dp,
             # and under D1+S5 the stress embedding in the condition trains from this loss, as under S5
             x1, enc_outputs, mask = x1.float(), enc_outputs.float(), mask.float()
+            enc_outputs, extra = self._split(enc_outputs)
             b, _, t = enc_outputs.shape
 
             # random timestep
@@ -178,7 +224,7 @@ class FlowMatchingDurationPrediction(nn.Module):
             y = (1 - (1 - self.sigma_min) * t) * z + t * x1
             u = x1 - (1 - self.sigma_min) * z
 
-            loss = F.mse_loss(self.estimator(y, mask, enc_outputs, t.squeeze()), u, reduction="sum") / (
+            loss = F.mse_loss(self.estimator(y, mask, enc_outputs, t.squeeze(), extra), u, reduction="sum") / (
                 torch.sum(mask) * u.shape[1]
             )
             return loss
@@ -189,7 +235,8 @@ def build_duration_fm(seed, **params):
     run seed's derivation, ``matcha.adapter.d1_init_seed``), inside ``torch.random.fork_rng``: the global RNG streams
     (CPU and CUDA) are left exactly as they were, so every other module of the model initialises as without the head
     (gate D0b). Only the CPU default generator is seeded (``torch.default_generator``), never ``torch.manual_seed``,
-    which would also reseed the CUDA generators that ``fork_rng(devices=[])`` doesn't restore."""
+    which would also reseed the CUDA generators that ``fork_rng(devices=[])`` doesn't restore. ``extra_channels``
+    (D1+S5) draws nothing more: the head is bitwise the D1 head at the same seed, plus a zero ``conv_1_extra``."""
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError(f"the D1 head's init seed must be a non-negative int, got {seed!r}")
     with torch.random.fork_rng(devices=[]):

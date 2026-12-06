@@ -133,13 +133,17 @@ class MatchaTTS(BaseLightningClass):  # 🍵
                 raise ValueError(f"duration_predictor {duration_predictor}: name must be flow_matching")
             # the head's condition is exactly proj_w's input: x_dp (speaker channels included), plus S5's stress
             # embedding under D1+S5
-            in_channels = self.encoder.proj_w.in_channels + self.encoder.proj_w.extra_channels
+            in_channels, extra_channels = self.encoder.proj_w.in_channels, self.encoder.proj_w.extra_channels
             if "seed" not in dp:  # only MatchaAdapter.build_model adds it; the configs have no seed key
                 raise ValueError(
                     "duration_predictor needs its init seed, matcha.adapter.d1_init_seed(run seed): build the model "
                     "with MatchaAdapter.build_model"
                 )
-            self.dur_fm = build_duration_fm(dp.pop("seed"), in_channels=in_channels, **dp)
+            # D1+S5 (THESIS ruling B, research/35 §4.2): the head at D1's width plus a zero conv_1_extra for the stress
+            # channels, so at the same seed it is bitwise the D1 head at init
+            self.dur_fm = build_duration_fm(
+                dp.pop("seed"), in_channels=in_channels, extra_channels=extra_channels, **dp
+            )
             self.encoder.proj_w.register_forward_pre_hook(_proj_w_unused_under_d1)
 
     def _encode(self, x, x_lengths, spks, stress, word_feats, word_idx):

@@ -200,6 +200,8 @@ def test_aa_controls_match_bitwise(controls):
     if arm == "round3_d1_s5":
         assert not torch.equal(model[S5_EMB].cpu(), init[S5_EMB])
         assert not model[S5_EXTRA].any()
+        # the head's own stress weights (THESIS ruling B, research/35 §4.2): zero at init, trained since
+        assert not init["dur_fm.estimator.conv_1_extra"].any() and model["dur_fm.estimator.conv_1_extra"].any()
 
 
 @pytest.mark.parametrize("stop_at", [3, 5], ids=["mid-epoch", "epoch-boundary"])

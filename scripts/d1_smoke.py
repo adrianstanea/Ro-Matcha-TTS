@@ -27,7 +27,8 @@ and D1's own:
 - ``proj_w`` (built, never called under D1) did not move from its init;
 - round3_d1_s5: S5's stress embedding rows 0 (unstressed) and 1 (primary) moved from their init
   (``dp_stress_seed(seed)``; the embedding trains from the D1 loss, research/35 §4.1), all 4 rows' moves reported,
-  and ``encoder.proj_w.conv_1_extra`` is still zero.
+  ``encoder.proj_w.conv_1_extra`` is still zero, and the head's own zero-initialised stress weights
+  ``dur_fm.estimator.conv_1_extra`` (THESIS ruling B, research/35 §4.2) moved from zero.
 
 ``s_per_step`` is the steady-state step time, from the second half of the run. The sidecar's sha256 is checked here
 before the run starts (the engine checks it again). Paths are resolved before the run (the engine runs from the fork
@@ -59,6 +60,7 @@ MAX_SKIPPED = 0.05  # fraction of the steps the GradScaler may skip
 MIN_AMP_SCALE = 1.0
 S5_EMB = "encoder.dp_stress_emb.weight"
 S5_EXTRA = "encoder.proj_w.conv_1_extra"
+HEAD_EXTRA = "dur_fm.estimator.conv_1_extra"  # D1+S5: the head's stress weights, zero at init (ruling B)
 
 
 def run(args, overrides):
@@ -119,8 +121,11 @@ def d1_checks(args, run_dir, state):
             "dp_emb_init_is_derived_seed": torch.equal(emb_init, init[S5_EMB]),  # the rebuilt init is S5's
             "dp_emb_rows_moved": moved,
             "dp_extra_still_zero": not bool(model[S5_EXTRA].any()),
+            "head_extra_init_zero": not bool(init[HEAD_EXTRA].any()),
+            "head_extra_moved": bool(model[HEAD_EXTRA].any()),
         }
         ok = ok and result["dp_emb_init_is_derived_seed"] and moved[0] and moved[1] and result["dp_extra_still_zero"]
+        ok = ok and result["head_extra_init_zero"] and result["head_extra_moved"]
     return result, ok
 
 
