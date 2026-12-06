@@ -264,6 +264,15 @@ def test_s2_adaptation_from_an_s2_base_uses_the_mean_row(manifest, controls, tmp
     rows, base_rows = got.pop("spk_emb.weight"), want.pop("spk_emb.weight")
     assert torch.equal(rows[:N_SPK], base_rows) and torch.equal(rows[N_SPK], base_rows.mean(0))  # the mean row
     assert _same(got, want)  # every other tensor, the stress table included
+    # The run itself started from the base (audit nit N5, as in Grad-TTS; the checks above call init_weights
+    # directly). Two Adam steps at lr 1e-4 move a weight by about 2e-4, so the step-2 export stays within 1e-2 of
+    # the base everywhere, while a random init is further than that from it: a run that skipped init_from fails here.
+    trained = {k: v.cpu() for k, v in export["model"].items()}
+    assert trained.keys() == got.keys() | {"spk_emb.weight"}
+    drift = {k: (trained[k].float() - got[k].float()).abs().max().item() for k in got if got[k].is_floating_point()}
+    assert max(drift.values()) < 1e-2, max(drift.items(), key=lambda kv: kv[1])
+    fresh = MatchaAdapter(cfg, speakers=speakers).build_model().state_dict()
+    assert max((fresh[k].float() - got[k].float()).abs().max().item() for k in drift) > 1e-2
     ds = build_datamodule(cfg, speakers).trainset
     assert {ds[i]["spk"] for i in range(len(ds))} == {N_SPK}  # every adaptation utterance gets the mean row
 

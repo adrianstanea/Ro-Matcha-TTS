@@ -161,6 +161,9 @@ def main(cfg: DictConfig) -> None:
     if torch.cuda.is_available():
         print(f"[matcha.train_engine] peak CUDA memory allocated {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
     print(f"[matcha.train_engine] {result} at step {engine.step}")
+    # One run per process (the queue, ro_tts_run). Under a Hydra `-m` multirun this SystemExit, a 0 included, is not
+    # caught as a job failure: it ends the whole sweep after the first job. Sweeps go through the queue instead
+    # (audit nit N6).
     sys.exit(exit_code(result))
 
 
