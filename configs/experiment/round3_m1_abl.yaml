@@ -1,0 +1,23 @@
+# @package _global_
+# M1-abl (research/35 §5; docs/collab/contract/M1-brief.md §2.1, signed by THESIS): SFM's ablated control. The M1
+# build, with the same modules and init draws (layer 6 at frame rate, proj_mu with coarse_loss, proj_sfm), but no SFM:
+# the decoder's mu slot carries the head's mel output X_h (proj_sfm rows 2..; its t_hat / log sigma2_hat rows are
+# computed and never read), and the flow is R1-spk's OT-CFM from x0 = eps * temperature over t in [0, 1] (diff_loss).
+# Losses: dur + prior + coarse + diff, weight 1. No mu/t/sigma losses, no alpha. Inference: NFE 10, temperature 0.667.
+#   python -m matcha.train_engine experiment=round3_m1_abl seed=<s>
+defaults:
+  - round1_spk
+  - _self_
+
+arm: round3_m1_abl
+round: round3
+tags: ["swara1", "round3", "m1_abl", "spk"]
+run_name: round3-m1-abl
+model:
+  sfm:
+    mode: abl # sfm (round3_m1) | abl (this arm); any other value is refused
+    smoothing_layers: 1
+    head_filter_channels: ${model.encoder.encoder_params.filter_channels_dp} # 256
+    head_kernel_size: 3
+    head_p_dropout: ${model.encoder.encoder_params.p_dropout} # 0.1
+    # no seed key: the adapter adds seed = m1_init_seed(run seed), the same as M1's

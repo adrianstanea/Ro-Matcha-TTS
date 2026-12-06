@@ -20,6 +20,12 @@ S5 (``model.dp_stress``, research/35 §2): the model gets ``dp_stress = {n, dim,
 stress embedding is drawn from that derived seed without touching the global RNG, so every other weight is
 R1-spk's. The data path, the export metadata and the adaptation checks are S2's (the A4′ sidecar, 4 ids).
 
+M1 / M1-abl (``model.sfm``, research/35 §5, docs/collab/contract/M1-brief.md): the model gets ``sfm = {..., seed:
+m1_init_seed(seed)}``; the SFM heads' default inits are drawn from that derived seed inside ``fork_rng``, so every
+other weight is R1-spk's. The training step logs the M1 losses (THESIS's §10 answer 4: M1 ``sfm_loss``,
+``coarse_loss``, ``mu_loss``, ``t_loss``, ``sigma_loss``; M1-abl ``diff_loss`` and ``coarse_loss``) and, under M1, the
+``sfm/*`` statistics of t_hat, t_h, sigma2_hat, sigma2_h and Delta (brief §3.6), which are logged and never summed.
+
 Validation is losses only (no synthesis). The engine owns the rest of the M0-M1 contract (Part C of
 docs/collab/contract/M0-M1-engine-brief.md in the dissertation repo):
 
@@ -48,12 +54,21 @@ from ro_tts_train.init_from import weights_of
 
 FRONTEND_NAME = "ro_tts_frontend"
 DP_STRESS_SEED_SALT = "ro-tts/s5/dp_stress"
+M1_INIT_SEED_SALT = "ro-tts/m1/sfm"
 
 
 def dp_stress_seed(seed: int) -> int:
     """S5: the seed of the duration-predictor stress embedding, derived from the run seed (the same rule in both
     forks): the first 8 bytes of sha256("ro-tts/s5/dp_stress/<seed>"), big-endian, as a 63-bit integer."""
     digest = hashlib.sha256(f"{DP_STRESS_SEED_SALT}/{seed}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") >> 1
+
+
+def m1_init_seed(seed: int) -> int:
+    """M1 / M1-abl: the init seed of the SFM heads (``proj_mu``, ``proj_sfm``), derived from the run seed by
+    ``dp_stress_seed``'s rule with another salt: the first 8 bytes of sha256("ro-tts/m1/sfm/<seed>"), big-endian, as a
+    63-bit integer. Both arms share it, so their heads are bitwise equal at the same seed (M1 brief §3.2)."""
+    digest = hashlib.sha256(f"{M1_INIT_SEED_SALT}/{seed}".encode()).digest()
     return int.from_bytes(digest[:8], "big") >> 1
 
 
@@ -110,6 +125,8 @@ class MatchaAdapter(TrainAdapter):
             model_cfg["n_spks"] = self.speakers.n_rows
         if self.cfg.model.dp_stress is not None:  # S5: the embedding's seed, derived from the run seed
             model_cfg["dp_stress"] = model_cfg["dp_stress"] | {"seed": dp_stress_seed(self.cfg.seed)}
+        if self.cfg.model.sfm is not None:  # M1: the SFM heads' init seed, derived from the run seed
+            model_cfg["sfm"] = model_cfg["sfm"] | {"seed": m1_init_seed(self.cfg.seed)}
         return hydra.utils.instantiate(model_cfg)
 
     def check_init(self, state: dict) -> None:
@@ -194,6 +211,9 @@ class MatchaAdapter(TrainAdapter):
         }
 
     def training_step(self, model: torch.nn.Module, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
+        if self.cfg.model.sfm is not None:  # M1 / M1-abl: the losses are summed, the sfm/* statistics only logged
+            losses, stats = model.get_losses_and_stats(batch)
+            return sum(losses.values()), losses | stats
         losses = model.get_losses(batch)
         return sum(losses.values()), losses  # exactly BaseLightningClass.training_step's total
 

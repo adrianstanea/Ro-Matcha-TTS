@@ -45,6 +45,14 @@
   built under ``torch.random.fork_rng`` so ``load`` leaves it untouched too;
 - sampler: the fixed-step Euler ODE solver (``cfm.solver: euler``), ``nfe`` = ``n_timesteps``; ``temperature``
   scales the initial noise, ``z = eps * temperature`` (upstream Matcha); ``length_scale`` is 1;
+- M1 (an export whose config sets ``model.sfm`` with mode ``sfm``, docs/collab/contract/M1-brief.md §3.4-§3.6): SFM's
+  start at t~ and the fixed-grid Euler from t~ to 1 (``BASECFM.sample_sfm``), with the same per-item generator, so
+  ``x0`` is the ``item_seed`` stream. ``alpha`` (>= 1) is the inference pin: ``SamplingSpec.alpha`` when
+  ``ro_tts_infer`` carries one (interface gap: it doesn't yet; its owner adds it), else
+  ``MatchaBackend(sfm_alpha=...)``, else 1 (SFM without the alpha boost: what the engine-path gate uses); both given
+  and different is refused. Each item's t_hat, sigma2_hat, t~, Delta and alpha go into ``sfm_metadata[item_id]``
+  (interface gap: ``SynthOutput`` has no metadata field). M1-abl (mode ``abl``) samples as R1-spk with mu := X_h and
+  refuses any alpha. Every other export's call is unchanged;
 - H3.1 word features (an export with ``model.word_features.dim > 0``): ``SynthItem`` has no feature field, so the
   backend takes a feature source at construction, ``MatchaBackend(word_features=<WordFeatureStore keyed by
   item_id>)`` (``matcha.data.word_features``; e.g. the precomputed RoTTS-Eval shard), and ``load`` refuses such an
@@ -175,11 +183,17 @@ class MatchaBackend:
         stress_labeller: StressLabeller | None = None,
         *,
         allow_legacy_stress: bool = False,
+        sfm_alpha: float | None = None,
     ) -> None:
         """``word_features``: the per-item feature source an H3.1 export needs; ``stress_labeller``: the A4′ labeller
         an export trained on A4′ stress labels needs (see the module docstring); ``allow_legacy_stress``: tests and
         gates only, accept an export trained through the ``espeak_legacy`` hatch (``data.stress_labels_source``),
-        which ``load`` refuses otherwise."""
+        which ``load`` refuses otherwise; ``sfm_alpha``: an M1 export's inference alpha (see the module docstring),
+        refused (at ``load``) for every other export."""
+        if sfm_alpha is not None and (isinstance(sfm_alpha, bool) or not float(sfm_alpha) >= 1):
+            raise ValueError(f"sfm_alpha must be >= 1 (arXiv:2505.12226 §3.2.3), got {sfm_alpha!r}")
+        self.sfm_alpha = None if sfm_alpha is None else float(sfm_alpha)
+        self.sfm_metadata: dict[str, dict[str, float]] = {}
         self.word_features = word_features
         self.stress_labeller = stress_labeller
         self.allow_legacy_stress = allow_legacy_stress
@@ -223,6 +237,9 @@ class MatchaBackend:
             raise ValueError("this export has no word features; don't pass a word_features source")
         if dim > 0 and self.word_features.dim != dim:
             raise ValueError(f"word_features source has dim {self.word_features.dim}, the export {dim}")
+        sfm = cfg.model.sfm
+        if self.sfm_alpha is not None and (sfm is None or sfm.mode != "sfm"):
+            raise ValueError("sfm_alpha is M1's (model.sfm mode sfm) inference scale; this export takes none")
         with torch.random.fork_rng(devices=[]):  # module init draws from the global RNG; restore it after
             model = MatchaAdapter(cfg, speakers=exp.speaker_map).build_model()
         model.load_state_dict(exp.state_dict, strict=True)
@@ -261,6 +278,21 @@ class MatchaBackend:
             row, enc = self._prepare(item)
             yield self._one(item, row, enc, sampling)
 
+    def _alpha(self, sampling: SamplingSpec) -> float | None:
+        """M1's alpha (see the module docstring); None for every other export, which refuses one."""
+        pinned = getattr(sampling, "alpha", None)  # ro_tts_infer's SamplingSpec has no alpha yet (interface gap)
+        sfm = self.cfg.model.sfm
+        if sfm is None or sfm.mode != "sfm":
+            if pinned is not None:
+                raise ValueError("sampling.alpha is M1's (model.sfm mode sfm) inference scale; this export takes none")
+            return None
+        if pinned is not None and self.sfm_alpha is not None and float(pinned) != self.sfm_alpha:
+            raise ValueError(f"sampling.alpha {pinned} != MatchaBackend(sfm_alpha={self.sfm_alpha})")
+        alpha = float(pinned) if pinned is not None else (self.sfm_alpha if self.sfm_alpha is not None else 1.0)
+        if not alpha >= 1:
+            raise ValueError(f"SFM needs alpha >= 1 (arXiv:2505.12226 §3.2.3), got {alpha}")
+        return alpha
+
     def _prepare(self, item: SynthItem) -> tuple[int | None, tuple[list[int], list[int]]]:
         """The item's speaker row and encoding; ``ItemRefused`` if the item is deliberately refused."""
         row = speaker_row(self.export, item)
@@ -292,10 +324,18 @@ class MatchaBackend:
             wf, wi = stack_word_features([(feats, idx)], len(tokens))
             words = {"word_feats": wf.to(self.device), "word_idx": wi.to(self.device)}
         generator = torch.Generator().manual_seed(item_seed(sampling.seed, item.item_id))
+        alpha = self._alpha(sampling)
+        if alpha is not None:  # M1 only: SFM's inference scale
+            words = words | {"alpha": alpha}
         out = self.model.synthesise(
             x, x_lengths, n_timesteps=sampling.nfe, temperature=sampling.temperature, spks=spks, length_scale=1.0,
             stress=s, generator=generator, **words,
         )  # fmt: skip
+        if "sfm" in out:  # M1: the per-item SFM values, for the alpha record and the evaluation (brief §3.6)
+            info = out["sfm"]
+            self.sfm_metadata[item.item_id] = {
+                k: float(info[k][0]) for k in ("t_hat", "sigma2_hat", "t_tilde", "delta")
+            } | {"alpha": float(info["alpha"])}
         mel = out["decoder_outputs"][0] * self._std + self._mean  # undo mean_std: a contract log-mel
         mel = np.ascontiguousarray(mel.to("cpu", torch.float32).numpy())
         # the only model signal: no frame was aligned to any token (zero duration sum)

@@ -3,6 +3,7 @@ import math
 import random
 
 import torch
+import torch.nn.functional as F
 
 import matcha.utils.monotonic_align as monotonic_align  # pylint: disable=consider-using-from-import
 from matcha import utils
@@ -18,6 +19,8 @@ from matcha.utils.model import (
 )
 
 log = utils.get_pylogger(__name__)
+
+SFM_MODES = ("sfm", "abl")  # M1 (shallow flow matching) and M1-abl (its ablated control), M1 brief §2.1
 
 
 def mas_log_prior(mu_x, y, n_feats):
@@ -59,6 +62,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         n_stress=0,
         word_features=None,
         dp_stress=None,
+        sfm=None,
     ):
         super().__init__()
 
@@ -67,6 +71,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         # dim 0 (every other arm) adds nothing.
         # S5: ``dp_stress`` is ``model.dp_stress`` plus the derived ``seed`` (matcha.adapter.dp_stress_seed), or None
         # (every other arm): ``stress`` ids then go to the duration predictor only, and the encoder gets none.
+        # M1: ``sfm`` is ``model.sfm`` plus the derived ``seed`` (matcha.adapter.m1_init_seed), or None (every other
+        # arm, and then nothing below changes): see the end.
         wf = dict(word_features or {})
         word_dim = int(wf.get("dim", 0))
         if word_dim > 0:
@@ -114,12 +120,80 @@ class MatchaTTS(BaseLightningClass):  # 🍵
 
         self.update_data_statistics(data_statistics)
 
+        # M1 / M1-abl (docs/collab/contract/M1-brief.md §3.2, signed by THESIS): shallow flow matching after Yang et
+        # al. (arXiv:2505.12226; ydqmkkx/ShallowFlowMatching-TTS 4b8b06d). The last encoder layer runs at frame rate,
+        # MAS and the prior use proj_m on the 5-layer output, the duration predictor its detached copy, and the heads
+        # proj_mu (the coarse mel X_g) and proj_sfm (X_h, t_hat, log sigma2_hat) are built here, last, from the
+        # derived seed inside fork_rng, so every module above initialises exactly as R1-spk's (gate D0b). The decoder
+        # keeps R1-spk's width: M1 feeds zeros in its mu slot, M1-abl the head's X_h.
+        self.sfm = None
+        if sfm is not None:
+            cfg = dict(sfm)
+            mode = cfg.get("mode")
+            if mode not in SFM_MODES:
+                raise ValueError(f"sfm {sfm}: mode must be one of {SFM_MODES}")
+            refused = {
+                "n_stress > 0": n_stress > 0, "word_features": word_dim > 0, "dp_stress": dp_stress is not None,
+                "out_size": out_size is not None,
+            }  # fmt: skip
+            if any(refused.values()):
+                raise ValueError(f"M1 (sfm) refuses {[k for k, v in refused.items() if v]} (M1 brief §3.3)")
+            if "seed" not in cfg:  # only MatchaAdapter.build_model adds it; the configs have no seed key
+                raise ValueError(
+                    "sfm needs its init seed, matcha.adapter.m1_init_seed(run seed): build the model with "
+                    "MatchaAdapter.build_model"
+                )
+            self.encoder.add_sfm_heads(
+                cfg["seed"], int(cfg["head_filter_channels"]), int(cfg["head_kernel_size"]),
+                float(cfg["head_p_dropout"]), smoothing_layers=int(cfg["smoothing_layers"]),
+            )  # fmt: skip
+            self.sfm = mode
+
     def _encode(self, x, x_lengths, spks, stress, word_feats, word_idx):
         """The text encoder, with ``stress`` routed: S5 gives the ids to the duration predictor only; every other arm
-        passes them to the encoder as before."""
+        passes them to the encoder as before. Returns (mu_x, logw, x_mask, h): ``h`` is None for every arm but M1,
+        where it is the phone-rate encoder output (B, hidden, T_text) that ``forward_smooth`` upsamples."""
         if self.dp_stress:
-            return self.encoder(x, x_lengths, spks, None, word_feats, word_idx, dp_stress=stress)
-        return self.encoder(x, x_lengths, spks, stress, word_feats, word_idx)
+            out = self.encoder(x, x_lengths, spks, None, word_feats, word_idx, dp_stress=stress)
+        else:
+            out = self.encoder(x, x_lengths, spks, stress, word_feats, word_idx)
+        return out if self.sfm is not None else (*out, None)
+
+    def _smooth(self, h, attn, y_mask):
+        """M1: the phone-rate output upsampled by ``attn`` (B, T_text, T_mel), then ``TextEncoder.forward_smooth``
+        (upstream matcha_tts.py:229-234, 151-154). Returns (X_g, X_h, t_hat, log_sigma2_hat)."""
+        h_y = torch.matmul(attn.squeeze(1).transpose(1, 2), h.transpose(1, 2))
+        return self.encoder.forward_smooth(h_y.transpose(1, 2), y_mask)
+
+    def get_losses(self, batch):
+        """Every arm but M1/M1-abl: ``BaseLightningClass.get_losses``, unchanged. M1/M1-abl: the losses of
+        ``get_losses_and_stats`` (THESIS's §10 answer 4 on the M1 brief)."""
+        if self.sfm is None:
+            return super().get_losses(batch)
+        return self.get_losses_and_stats(batch)[0]
+
+    def get_losses_and_stats(self, batch):
+        """M1/M1-abl: (losses, stats). Losses, all weight 1 (their sum is the training loss): M1 ``dur_loss``,
+        ``prior_loss``, ``sfm_loss`` (the SFM flow-matching term), ``coarse_loss``, ``mu_loss``, ``t_loss``,
+        ``sigma_loss``; M1-abl ``dur_loss``, ``prior_loss``, ``diff_loss`` (R1-spk's CFM loss with mu := X_h),
+        ``coarse_loss``. Stats (M1 only, logged, never summed): ``BASECFM.compute_loss_sfm``'s ``sfm/*`` batch means."""
+        if self.sfm is None:
+            raise ValueError("get_losses_and_stats is M1's (model.sfm); this model has none")
+        dur_loss, prior_loss, flow_loss, _, extra = self(
+            x=batch["x"],
+            x_lengths=batch["x_lengths"],
+            y=batch["y"],
+            y_lengths=batch["y_lengths"],
+            spks=batch["spks"],
+            out_size=self.out_size,
+            durations=batch["durations"],
+            stress=batch.get("stress"),
+            word_feats=batch.get("word_feats"),
+            word_idx=batch.get("word_idx"),
+        )
+        flow_key = "sfm_loss" if self.sfm == "sfm" else "diff_loss"
+        losses = {"dur_loss": dur_loss, "prior_loss": prior_loss, flow_key: flow_loss} | extra["losses"]
+        return losses, extra["stats"]
 
     @torch.inference_mode()
     def synthesise(
@@ -134,6 +208,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         generator=None,
         word_feats=None,
         word_idx=None,
+        alpha=None,
     ):
         """
         Generates mel-spectrogram from text. Returns:
@@ -156,6 +231,12 @@ class MatchaTTS(BaseLightningClass):  # 🍵
                 the CPU in float32) instead of the global RNG. None (the default) is unchanged.
             word_feats, word_idx (torch.Tensor, optional): H3.1 word features (B, max_words + 1, dim) with the zero
                 row 0, and each token's row (B, max_text_length); required exactly when the model has them.
+            alpha (float, optional): M1 only, SFM's inference scale (>= 1; None means 1). Refused for every other
+                arm, M1-abl included. M1 requires ``generator``.
+
+        M1 / M1-abl: the decoder starts from the head's X_h (M1: SFM's start state at t~, ``BASECFM.sample_sfm``;
+        M1-abl: R1-spk's ``CFM.forward`` with mu := X_h), and ``encoder_outputs`` is the coarse mel X_g. M1 adds
+        "sfm": {"t_hat", "sigma2_hat", "t_tilde", "delta": per-item (B,) tensors, "alpha": float}.
 
         Returns:
             dict: {
@@ -180,8 +261,13 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             # Get speaker embedding
             spks = self.spk_emb(spks.long())
 
-        # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
-        mu_x, logw, x_mask = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
+        if alpha is not None and self.sfm != "sfm":
+            raise ValueError("alpha is M1's (SFM) inference scale; this model takes none (M1-abl gets no alpha)")
+        if self.sfm == "sfm" and generator is None:
+            raise ValueError("M1 synthesis draws its noise from generator (item_seed); got none")
+
+        # Get encoder_outputs `mu_x` and log-scaled token durations `logw` (M1: and the phone-rate output `h`)
+        mu_x, logw, x_mask, h = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
 
         w = torch.exp(logw) * x_mask
         w_ceil = torch.ceil(w) * length_scale
@@ -200,13 +286,26 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         encoder_outputs = mu_y[:, :, :y_max_length]
 
         # Generate sample tracing the probability flow
-        decoder_outputs = self.decoder(mu_y, y_mask, n_timesteps, temperature, spks, generator=generator)
+        sfm_info = None
+        if self.sfm is None:
+            decoder_outputs = self.decoder(mu_y, y_mask, n_timesteps, temperature, spks, generator=generator)
+        else:  # M1 / M1-abl: the coarse mel is the encoder output; the decoder starts from the head's X_h
+            x_g, xp, tp, logsigma_p = self._smooth(h, attn, y_mask)
+            encoder_outputs = x_g[:, :, :y_max_length]
+            if self.sfm == "sfm":
+                a = 1.0 if alpha is None else float(alpha)
+                decoder_outputs, sfm_info = self.decoder.sample_sfm(
+                    xp, tp, logsigma_p, y_mask, n_timesteps, temperature, a, generator, spks=spks
+                )
+                sfm_info = sfm_info | {"alpha": a}
+            else:
+                decoder_outputs = self.decoder(xp, y_mask, n_timesteps, temperature, spks, generator=generator)
         decoder_outputs = decoder_outputs[:, :, :y_max_length]
 
         t = (dt.datetime.now() - t).total_seconds()
         rtf = t * 22050 / (decoder_outputs.shape[-1] * 256)
 
-        return {
+        out = {
             "encoder_outputs": encoder_outputs,
             "decoder_outputs": decoder_outputs,
             "attn": attn[:, :, :y_max_length],
@@ -214,6 +313,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             "mel_lengths": y_lengths,
             "rtf": rtf,
         }
+        return out if sfm_info is None else out | {"sfm": sfm_info}
 
     def forward(
         self,
@@ -230,7 +330,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         word_idx=None,
     ):
         """
-        Computes 3 losses:
+        Computes 3 losses (M1 / M1-abl: more; see the end of this docstring):
             1. duration loss: loss between predicted token durations and those extracted by Monotonic Alignment
                Search (MAS).
             2. prior loss: loss between mel-spectrogram and encoder outputs.
@@ -251,13 +351,19 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             spks (torch.Tensor, optional): speaker ids.
                 shape: (batch_size,)
             word_feats, word_idx (torch.Tensor, optional): H3.1 word features, as in ``synthesise``.
+
+        Returns (dur_loss, prior_loss, diff_loss, attn). M1 / M1-abl (``sfm``) return a fifth item, {"losses": ...,
+        "stats": ...}: M1's third loss is SFM's flow-matching term and the extra losses are ``coarse_loss``,
+        ``mu_loss``, ``t_loss``, ``sigma_loss`` (stats: ``BASECFM.compute_loss_sfm``'s); M1-abl's third is R1-spk's CFM
+        loss with mu := X_h and the extra loss is ``coarse_loss`` (no stats). The prior loss is on proj_m's alignment
+        mean in every arm.
         """
         if self.n_spks > 1:
             # Get speaker embedding
             spks = self.spk_emb(spks)
 
-        # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
-        mu_x, logw, x_mask = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
+        # Get encoder_outputs `mu_x` and log-scaled token durations `logw` (M1: and the phone-rate output `h`)
+        mu_x, logw, x_mask, h = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
         y_max_length = y.shape[-1]
 
         y_mask = sequence_mask(y_lengths, y_max_length).unsqueeze(1).to(x_mask)
@@ -281,6 +387,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         #   - "Hack" taken from Grad-TTS, in case of Grad-TTS, we cannot train batch size 32 on a 24GB GPU without it
         #   - Do not need this hack for Matcha-TTS, but it works with it as well
         # Audit C3b: no change; this crop is dead code for the Round arms (configs/model/matcha.yaml out_size: null).
+        if self.sfm is not None and out_size is not None:
+            raise ValueError("M1 (sfm) trains on full utterances (upstream SFM): out_size must be None")
         if not isinstance(out_size, type(None)):
             max_offset = (y_lengths - out_size).clamp(0)
             offset_ranges = list(zip([0] * max_offset.shape[0], max_offset.cpu().numpy(), strict=False))
@@ -309,8 +417,22 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         mu_y = torch.matmul(attn.squeeze(1).transpose(1, 2), mu_x.transpose(1, 2))
         mu_y = mu_y.transpose(1, 2)
 
-        # Compute loss of the decoder
-        diff_loss, _ = self.decoder.compute_loss(x1=y, mask=y_mask, mu=mu_y, spks=spks, cond=cond)
+        extra = None
+        if self.sfm is None:
+            # Compute loss of the decoder
+            diff_loss, _ = self.decoder.compute_loss(x1=y, mask=y_mask, mu=mu_y, spks=spks, cond=cond)
+        else:  # M1 / M1-abl (upstream matcha_tts.py:229-243): layer 6 at frame rate, the heads, the flow loss
+            x_g, xp, tp, logsigma_p = self._smooth(h, attn, y_mask)
+            if self.sfm == "sfm":
+                sfm_losses, stats = self.decoder.compute_loss_sfm(y, y_mask, xp, tp, logsigma_p, spks=spks, cond=cond)
+                diff_loss = sfm_losses.pop("sfm_loss")
+            else:  # M1-abl: R1-spk's CFM loss, its draw order and dtype rule, with the head's X_h as the condition
+                diff_loss, _ = self.decoder.compute_loss(x1=y, mask=y_mask, mu=xp, spks=spks, cond=cond)
+                sfm_losses, stats = {}, {}
+            with torch.autocast(device_type=y.device.type, enabled=False):  # fp32 loss sum (brief §3.3)
+                coarse_loss = F.mse_loss(x_g.float(), y.float(), reduction="none")
+                coarse_loss = torch.sum(coarse_loss) / (torch.sum(y_mask) * self.n_feats)
+            extra = {"losses": {"coarse_loss": coarse_loss} | sfm_losses, "stats": stats}
 
         if self.prior_loss:
             prior_loss = torch.sum(0.5 * ((y - mu_y) ** 2 + math.log(2 * math.pi)) * y_mask)
@@ -318,4 +440,6 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         else:
             prior_loss = 0
 
+        if extra is not None:
+            return dur_loss, prior_loss, diff_loss, attn, extra
         return dur_loss, prior_loss, diff_loss, attn
