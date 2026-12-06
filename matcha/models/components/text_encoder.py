@@ -1,4 +1,4 @@
-""" from https://github.com/jaywalnut310/glow-tts """
+"""from https://github.com/jaywalnut310/glow-tts"""
 
 import math
 
@@ -483,8 +483,10 @@ class TextEncoder(nn.Module):
         frame rate (``forward_smooth``), and ``proj_mu``/``proj_sfm`` are built from ``seed`` (``build_sfm_heads``).
         MatchaTTS calls this last, after the decoder, so no existing module's init draws move. Only one smoothing layer
         is implemented (upstream's)."""
-        if smoothing_layers != 1 or self.encoder.n_layers < 1:
+        if smoothing_layers != 1:
             raise ValueError(f"M1: one smoothing layer (upstream SFM) is implemented, got {smoothing_layers}")
+        if self.encoder.n_layers < 1:
+            raise ValueError(f"M1: the smoothing layer is the encoder's last; the encoder has {self.encoder.n_layers}")
         if self.stress_emb is not None or self.dp_stress_emb is not None or self.word_dim > 0:
             raise ValueError("M1 (SFM) is built on R1-spk only: no stress ids, no dp_stress, no word features")
         hidden = self.n_channels + (self.spk_emb_dim if self.n_spks > 1 else 0)

@@ -47,11 +47,12 @@
   scales the initial noise, ``z = eps * temperature`` (upstream Matcha); ``length_scale`` is 1;
 - M1 (an export whose config sets ``model.sfm`` with mode ``sfm``, docs/collab/contract/M1-brief.md §3.4-§3.6): SFM's
   start at t~ and the fixed-grid Euler from t~ to 1 (``BASECFM.sample_sfm``), with the same per-item generator, so
-  ``x0`` is the ``item_seed`` stream. ``alpha`` (>= 1) is the inference pin: ``SamplingSpec.alpha`` when
-  ``ro_tts_infer`` carries one (interface gap: it doesn't yet; its owner adds it), else
-  ``MatchaBackend(sfm_alpha=...)``, else 1 (SFM without the alpha boost: what the engine-path gate uses); both given
-  and different is refused. Each item's t_hat, sigma2_hat, t~, Delta and alpha go into ``sfm_metadata[item_id]``
-  (interface gap: ``SynthOutput`` has no metadata field). M1-abl (mode ``abl``) samples as R1-spk with mu := X_h and
+  ``x0`` is the ``item_seed`` stream. ``alpha`` (finite, >= 1) is the inference pin and is required, with no default
+  (THESIS ruling, research/35 §5.2): ``SamplingSpec.alpha`` when ``ro_tts_infer`` carries one (interface gap: it
+  doesn't yet; its owner adds it), else ``MatchaBackend(sfm_alpha=...)``; neither is refused at synthesis, both given
+  and different too. Each item's t_hat, sigma2_hat, t~, Delta and alpha go into
+  ``sfm_metadata[(item_id, seed, alpha)]``, cleared at every ``load`` (interface gap: ``SynthOutput`` has no metadata
+  field). M1-abl (mode ``abl``) samples as R1-spk with mu := X_h and
   refuses any alpha. Every other export's call is unchanged;
 - H3.1 word features (an export with ``model.word_features.dim > 0``): ``SynthItem`` has no feature field, so the
   backend takes a feature source at construction, ``MatchaBackend(word_features=<WordFeatureStore keyed by
@@ -74,6 +75,7 @@ import torch
 from matcha.adapter import FRONTEND_NAME, MatchaAdapter
 from matcha.data.word_features import WordFeatureStore, check_item, stack_word_features
 from matcha.engine_config import MatchaRunConfig
+from matcha.models.components.flow_matching import check_sfm_alpha
 from ro_tts_frontend import FRONTEND_VERSION, RomanianPhonemizer, encode, normalize
 from ro_tts_frontend.oracle import StressOverrideRefused, stress_override_phonemes
 from ro_tts_frontend.s2_labels import A4_RULE, StressLabeller, encode_labelled
@@ -190,10 +192,9 @@ class MatchaBackend:
         gates only, accept an export trained through the ``espeak_legacy`` hatch (``data.stress_labels_source``),
         which ``load`` refuses otherwise; ``sfm_alpha``: an M1 export's inference alpha (see the module docstring),
         refused (at ``load``) for every other export."""
-        if sfm_alpha is not None and (isinstance(sfm_alpha, bool) or not float(sfm_alpha) >= 1):
-            raise ValueError(f"sfm_alpha must be >= 1 (arXiv:2505.12226 §3.2.3), got {sfm_alpha!r}")
-        self.sfm_alpha = None if sfm_alpha is None else float(sfm_alpha)
-        self.sfm_metadata: dict[str, dict[str, float]] = {}
+        self.sfm_alpha = None if sfm_alpha is None else check_sfm_alpha(sfm_alpha)
+        # M1: per synthesised item, keyed (item_id, sampling seed, alpha) so another seed or alpha keeps its own record
+        self.sfm_metadata: dict[tuple[str, int, float], dict[str, float]] = {}
         self.word_features = word_features
         self.stress_labeller = stress_labeller
         self.allow_legacy_stress = allow_legacy_stress
@@ -211,6 +212,7 @@ class MatchaBackend:
         if dtype != "float32":
             raise ValueError(f"dtype {dtype!r}: Matcha samples in fp32 here (no fp16 inference gate has been run)")
         exp = read_export(Path(export))  # format, frontend name, mel contract, speaker map consistency
+        self.sfm_metadata = {}  # a new export: the old records described another model
         if (FRONTEND_NAME, exp.frontend_version) != SUPPORTED_FRONTEND or FRONTEND_VERSION != exp.frontend_version:
             raise ValueError(
                 f"export frontend {exp.frontend_version!r} (installed {FRONTEND_VERSION!r}); this backend reproduces "
@@ -279,19 +281,21 @@ class MatchaBackend:
             yield self._one(item, row, enc, sampling)
 
     def _alpha(self, sampling: SamplingSpec) -> float | None:
-        """M1's alpha (see the module docstring); None for every other export, which refuses one."""
+        """M1's alpha (see the module docstring), required; None for every other export, which refuses one."""
         pinned = getattr(sampling, "alpha", None)  # ro_tts_infer's SamplingSpec has no alpha yet (interface gap)
         sfm = self.cfg.model.sfm
         if sfm is None or sfm.mode != "sfm":
             if pinned is not None:
                 raise ValueError("sampling.alpha is M1's (model.sfm mode sfm) inference scale; this export takes none")
             return None
-        if pinned is not None and self.sfm_alpha is not None and float(pinned) != self.sfm_alpha:
+        pinned = None if pinned is None else check_sfm_alpha(pinned)
+        if pinned is not None and self.sfm_alpha is not None and pinned != self.sfm_alpha:
             raise ValueError(f"sampling.alpha {pinned} != MatchaBackend(sfm_alpha={self.sfm_alpha})")
-        alpha = float(pinned) if pinned is not None else (self.sfm_alpha if self.sfm_alpha is not None else 1.0)
-        if not alpha >= 1:
-            raise ValueError(f"SFM needs alpha >= 1 (arXiv:2505.12226 §3.2.3), got {alpha}")
-        return alpha
+        if pinned is None and self.sfm_alpha is None:
+            raise ValueError(
+                "an M1 export needs its alpha: SamplingSpec.alpha or MatchaBackend(sfm_alpha=...); there is no default"
+            )
+        return pinned if pinned is not None else self.sfm_alpha
 
     def _prepare(self, item: SynthItem) -> tuple[int | None, tuple[list[int], list[int]]]:
         """The item's speaker row and encoding; ``ItemRefused`` if the item is deliberately refused."""
@@ -333,7 +337,7 @@ class MatchaBackend:
         )  # fmt: skip
         if "sfm" in out:  # M1: the per-item SFM values, for the alpha record and the evaluation (brief §3.6)
             info = out["sfm"]
-            self.sfm_metadata[item.item_id] = {
+            self.sfm_metadata[(item.item_id, sampling.seed, alpha)] = {
                 k: float(info[k][0]) for k in ("t_hat", "sigma2_hat", "t_tilde", "delta")
             } | {"alpha": float(info["alpha"])}
         mel = out["decoder_outputs"][0] * self._std + self._mean  # undo mean_std: a contract log-mel

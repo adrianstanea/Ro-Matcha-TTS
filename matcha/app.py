@@ -106,6 +106,7 @@ def process_text_gradio(text):
 
 @torch.inference_mode()
 def synthesise_mel(text, text_length, n_timesteps, temperature, length_scale, spk):
+    model.refuse_m1("matcha.app.synthesise_mel")
     spk = torch.tensor([spk], device=device, dtype=torch.long) if spk >= 0 else None
     output = model.synthesise(
         text,

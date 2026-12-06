@@ -60,9 +60,15 @@ licence: research use only, so no upstream file is stored in this repository).
   Result (2026-12-06, after the criteria were fixed): M1-abl passed ``check_backend``; **M1 failed it** at "a different
   seed gave the same mel". Diagnosis: the 2-step export predicts sigma2_hat near 1, so Delta > 1 for every item, and
   with Delta clamped the start's noise coefficient sqrt(max((1 - (1 - sigma_min) t~)^2 - sigma2~, 0)) is 0 (upstream's
-  maths, M1a), so the mel is seed-independent. Recorded as ``test_m1_check_backend`` (xfail, strict) and
-  ``test_m1_backend_conformance_but_the_seed`` (the other checks, and the diagnosis); open for CONTRACT. Under the
-  clamp alpha cancels too, which the engine test now checks instead of "alpha 1 and 2.5 differ".
+  maths, M1a), so the mel is seed-independent. Under the clamp alpha cancels too, which the engine test checks
+  instead of "alpha 1 and 2.5 differ".
+  THESIS ruling (research/35 §5.2, collab/thesis 7fed5a5), replacing the strict xfail of the first pass: (i) an M1
+  export whose head is set so that Delta < 1 (no clamp) on every item passes ``check_backend`` in full, seed
+  dependence included; (ii) with the head set so that Delta > 1 on every item, the mel is seed-independent and the
+  other conformance checks hold. alpha has no default: an M1 export without ``SamplingSpec.alpha`` or ``sfm_alpha``
+  is refused at synthesis, and so is M1 ``synthesise`` without alpha. alpha must be finite and >= 1 everywhere.
+  ``sfm_metadata`` is keyed (item_id, seed, alpha) and cleared by ``load``. The legacy entry points (CLI, Gradio app,
+  ONNX export, Lightning validation plot) refuse an M1 model.
 - **Config.** round3_m1 / round3_m1_abl are round1_spk except arm, round, run name, tags and the ``sfm`` block, which
   enters the resolved config and the identity. Refused: the block on another arm, an M1 arm without it, the other
   arm's mode or an unknown one, ``smoothing_layers`` other than 1, ``head_filter_channels`` < 4 or not an int, an even
@@ -79,6 +85,8 @@ licence: research use only, so no upstream file is stored in this repository).
     python tests/test_m1.py m1c <arm>                # the M1c digest (the second process)
     python tests/test_m1.py m1c-batch                # batch 3 vs three batch-1 runs (informational)
     python tests/test_m1.py numerics                 # the fp32 island against fp64 (diagnostic)
+    python tests/test_m1.py clamp-seed <empty dir>   # clamped heads: noise coefficient and seed-7/8 mel difference
+    python tests/test_m1.py legacy-refusals          # the ONNX export's refusal (a subprocess of the test)
 """
 
 import contextlib
@@ -950,12 +958,85 @@ def test_m1c_m1_synthesis_needs_a_generator_and_alpha_is_m1s():
     for m in (abl, spk):
         with pytest.raises(ValueError, match="alpha"):
             m.synthesise(*args, generator=torch.Generator().manual_seed(1), alpha=2.5)
-    with pytest.raises(ValueError, match="alpha >= 1"):
-        m1.synthesise(*args, generator=torch.Generator().manual_seed(1), alpha=0.5)
+    with pytest.raises(ValueError, match="explicit alpha"):  # THESIS ruling (research/35 §5.2): no default
+        m1.synthesise(*args, generator=torch.Generator().manual_seed(1))
+    for bad in (0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite alpha >= 1"):
+            m1.synthesise(*args, generator=torch.Generator().manual_seed(1), alpha=bad)
     with pytest.raises(TypeError, match="Generator"):
         m1.decoder.sample_sfm(
             torch.zeros(1, 80, 4), torch.zeros(1, 1, 1), torch.zeros(1, 1, 1), torch.ones(1, 1, 4), 2, 0.667, 1.0, None
         )
+
+
+def test_alpha_must_be_finite_and_at_least_one():
+    """Review nit 2b: NaN and inf passed ``alpha < 1`` / ``float(alpha) >= 1``; every entry now refuses them."""
+    from matcha.models.components.flow_matching import check_sfm_alpha
+
+    assert check_sfm_alpha(1) == 1.0 and check_sfm_alpha(2.5) == 2.5
+    for bad in (float("nan"), float("inf"), float("-inf"), 0.5, 0, -1, True, "2", None):
+        with pytest.raises(ValueError, match="finite alpha >= 1"):
+            check_sfm_alpha(bad)
+    cfm = _field_cfm()
+    xp, tp, ls = torch.ones(1, 80, 4), torch.full((1, 1, 1), 0.3), torch.full((1, 1, 1), math.log(0.04))
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite alpha >= 1"):
+            cfm.sfm_start(xp, tp, ls, torch.zeros_like(xp), bad)
+
+
+def test_legacy_synthesis_entry_points_refuse_m1():
+    """Review nit 2a: the entry points that call ``synthesise`` without a generator or an alpha (the CLI, the ONNX
+    export, the Lightning validation plot; the Gradio app the same way, by reading) refuse an M1 model with a clear
+    error; M1-abl and R1-spk pass the check. The ONNX module sets global seeds at import, so it is checked in a
+    subprocess (``python tests/test_m1.py legacy-refusals``)."""
+    from matcha import cli
+
+    _, m1, _ = build_arm("round3_m1")
+    for arm in ("round3_m1_abl", "round1_spk"):
+        build_arm(arm)[1].refuse_m1("test")  # passes
+    for fn in (cli.batched_synthesis, cli.unbatched_synthesis):
+        with pytest.raises(ValueError, match=f"matcha.cli.{fn.__name__}: an M1"):
+            fn(SimpleNamespace(), "cpu", m1, None, None, ["x"], None)
+    with pytest.raises(ValueError, match="on_validation_end: an M1"):
+        m1.on_validation_end()
+    app = (ROOT / "matcha" / "app.py").read_text()  # importing app.py starts Gradio and loads checkpoints
+    body = app[app.index("def synthesise_mel(") :]
+    assert body.index('model.refuse_m1("matcha.app.synthesise_mel")') < body.index("model.synthesise(")
+    env = os.environ | {"PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
+    res = subprocess.run(
+        [sys.executable, str(Path(__file__)), "legacy-refusals"], cwd=ROOT, env=env, capture_output=True, text=True,
+        timeout=900,
+    )  # fmt: skip
+    assert res.returncode == 0, res.stderr[-3000:]
+    assert json.loads(res.stdout.strip().splitlines()[-1]) == {
+        "round3_m1": "matcha.onnx.export.get_exportable_module: an M1",
+        "round3_m1_abl": "ok",
+        "round1_spk": "ok",
+    }
+
+
+def legacy_refusals() -> dict:
+    from matcha.onnx.export import get_exportable_module
+
+    out = {}
+    for arm in ("round3_m1", "round3_m1_abl", "round1_spk"):
+        model = build_arm(arm)[1]
+        try:
+            get_exportable_module(model, None, 4)
+            out[arm] = "ok"
+        except ValueError as exc:
+            out[arm] = str(exc)[: len("matcha.onnx.export.get_exportable_module: an M1")]
+    return out
+
+
+def test_heads_need_one_smoothing_layer_and_an_encoder_layer():
+    """Review nit 2d: the two refusals of ``add_sfm_heads`` name their own cause."""
+    enc = TextEncoder("RoPE Encoder", ENC_PARAMS, DP_PARAMS, 178, 16, 64)
+    with pytest.raises(ValueError, match="one smoothing layer"):
+        enc.add_sfm_heads(1, 256, 3, 0.1, smoothing_layers=2)
+    empty = TextEncoder("RoPE Encoder", SimpleNamespace(**(vars(ENC_PARAMS) | {"n_layers": 0})), DP_PARAMS, 178, 16, 64)
+    with pytest.raises(ValueError, match="the encoder has 0"):
+        empty.add_sfm_heads(1, 256, 3, 0.1)
 
 
 # === M1-abl parity =================================================================================================
@@ -1148,8 +1229,10 @@ def _mel(backend, item, sampling):
 def test_m1_trains_through_the_engine_and_synthesises(m1_exports, arm):
     """2 engine steps (tiny dims, fp32) write an export whose config records the block and whose weights carry the
     heads, which moved from their init; the logged keys are exactly the engine's, the arm's losses and (M1) the sfm/*
-    statistics; the backend synthesises at NFE 10 (M1 at alpha 1 and 2.5, with per-item metadata). M1-abl passes
-    ``check_backend`` here; M1's ``check_backend`` is ``test_m1_check_backend`` (see there)."""
+    statistics; the backend synthesises at NFE 10 (M1 at alpha 1 and 2.5, passed explicitly, with per-item metadata;
+    no alpha is refused). M1-abl passes ``check_backend`` here; M1's is
+    ``test_m1_check_backend_passes_without_the_clamp`` and ``test_m1_clamped_head_is_seed_independent`` (THESIS
+    ruling, research/35 §5.2)."""
     from accelerate.utils import set_seed
     from matcha.adapter import MatchaAdapter
     from matcha.backend import MatchaBackend
@@ -1192,6 +1275,10 @@ def test_m1_trains_through_the_engine_and_synthesises(m1_exports, arm):
         _mel(backend, item, sampling)
         assert backend.sfm_metadata == {}
         return
+    missing = MatchaBackend()  # no SamplingSpec.alpha in ro_tts_infer yet, and no sfm_alpha: refused, no default
+    missing.load(path, device="cpu", dtype="float32")
+    with pytest.raises(ValueError, match="needs its alpha"):
+        _mel(missing, item, sampling)
     mels, metas = {}, {}
     for alpha in (1.0, 2.5):
         backend = MatchaBackend(sfm_alpha=alpha)
@@ -1200,7 +1287,8 @@ def test_m1_trains_through_the_engine_and_synthesises(m1_exports, arm):
         before = torch.get_rng_state()
         mels[alpha] = _mel(backend, item, sampling)
         assert torch.equal(before, torch.get_rng_state())
-        meta = metas[alpha] = backend.sfm_metadata["rotts-0001"]
+        assert list(backend.sfm_metadata) == [("rotts-0001", SAMPLING_SEED, alpha)]
+        meta = metas[alpha] = backend.sfm_metadata["rotts-0001", SAMPLING_SEED, alpha]
         assert set(meta) == {"t_hat", "sigma2_hat", "t_tilde", "delta", "alpha"} and meta["alpha"] == alpha
         assert all(math.isfinite(v) for v in meta.values())
         want = max(alpha * (math.sqrt(meta["sigma2_hat"]) + (1 - SIGMA_MIN) * meta["t_hat"]), 1.0)
@@ -1211,31 +1299,88 @@ def test_m1_trains_through_the_engine_and_synthesises(m1_exports, arm):
         assert math.isclose(metas[1.0]["t_tilde"], metas[2.5]["t_tilde"], rel_tol=1e-6)
     else:
         assert not (mels[1.0].shape == mels[2.5].shape and (mels[1.0] == mels[2.5]).all())
-    with pytest.raises(ValueError, match="sfm_alpha must be >= 1"):
-        MatchaBackend(sfm_alpha=0.5)
+
+
+def _sampling_with_alpha():
+    """``SamplingSpec`` with an ``alpha`` field, as ro_tts_infer will carry it (the backend reads it if present)."""
+    from ro_tts_infer.contracts import SamplingSpec
+
+    class SamplingWithAlpha(SamplingSpec):
+        alpha: float | None = None
+
+    return SamplingWithAlpha
+
+
+def _scaled_sum(meta: dict) -> float:
+    """alpha (sqrt(sigma2_hat) + (1 - sigma_min) t_hat): Delta is its max with 1, so "Delta < 1" in the ruling means
+    this value is below 1 (and the recorded Delta is exactly 1, no clamp)."""
+    return meta["alpha"] * (math.sqrt(meta["sigma2_hat"]) + (1 - SIGMA_MIN) * meta["t_hat"])
+
+
+def set_head(path: Path, out: Path, t_hat: float, sigma2_hat: float) -> Path:
+    """A copy of the M1 export ``path`` whose head predicts the same t_hat and sigma2_hat for every item: rows 0 and 1
+    of ``encoder.proj_sfm.proj`` get zero weights and the biases logit(t_hat) and log(sigma2_hat), so the frame means
+    are those values (up to fp32 rounding). Every other tensor is unchanged."""
+    raw = torch.load(path, weights_only=True)
+    w, bias = raw["model"]["encoder.proj_sfm.proj.weight"], raw["model"]["encoder.proj_sfm.proj.bias"]
+    w[:2] = 0.0
+    bias[0], bias[1] = math.log(t_hat / (1 - t_hat)), math.log(sigma2_hat)
+    torch.save(raw, out)
+    return out
 
 
 @needs_manifest
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Pre-registered gate FAILED (2026-12-06): check_backend's 'a different seed gave the same mel'. The tiny "
-    "2-step export predicts sigma2_hat ~ 1, so Delta > 1 for every item; when Delta clamps, (1 - (1 - sigma_min) t~)^2 "
-    "= sigma2~ and the start's noise coefficient sqrt(max(., 0)) is 0 (upstream's maths), so the mel does not depend "
-    "on the seed. Open for CONTRACT: the conformance check vs SFM's noise-free start.",
-)
-def test_m1_check_backend(m1_exports):
+def test_m1_check_backend_passes_without_the_clamp(m1_exports, tmp_path):
+    """THESIS ruling on the Delta clamp (research/35 §5.2), (i): an M1 export whose head gives Delta < 1 for every item
+    (t_hat 0.2, sigma2_hat 0.01: 0.1 + 0.2 (1 - sigma_min) < 1 at alpha 1, so Delta = 1) passes ``check_backend`` in
+    full, the seed dependence included, with alpha passed explicitly (``MatchaBackend(sfm_alpha=1.0)``)."""
     from matcha.backend import MatchaBackend
 
     from ro_tts_infer.testing import check_backend
 
-    check_backend(MatchaBackend, m1_exports("round3_m1"))
+    path = set_head(m1_exports("round3_m1"), tmp_path / "unclamped.pt", t_hat=0.2, sigma2_hat=0.01)
+    made = []
+
+    def factory():
+        made.append(MatchaBackend(sfm_alpha=1.0))
+        return made[-1]
+
+    summary = check_backend(factory, path)
+    assert summary["items"] == 3 and all(n > 0 for n in summary["frames"].values())
+    (backend,) = made
+    assert {seed for _, seed, _ in backend.sfm_metadata} == {7, 8}  # check_backend's seed and the other one
+    for key, meta in backend.sfm_metadata.items():
+        assert _scaled_sum(meta) < 1 and meta["delta"] == 1.0, (key, meta)  # no clamp on any item
+        assert math.isclose(meta["t_hat"], 0.2, rel_tol=1e-5), (key, meta)
+        assert math.isclose(meta["sigma2_hat"], 0.01, rel_tol=1e-5), (key, meta)
+
+
+def _noise_coefficients(backend, monkeypatch) -> list:
+    """Spy on the backend model's ``sfm_start``: per call, the start's noise coefficient sqrt(max((1 - (1 - sigma_min)
+    t~)^2 - sigma2~, 0)), read as ``sfm_start`` itself computes it (X_h = 0, x0 = 1), one value per item."""
+    seen, original = [], backend.model.decoder.sfm_start
+
+    def spy(xp, tp, logsigma_p, x0, alpha):
+        coef, _, _ = original(torch.zeros_like(xp), tp, logsigma_p, torch.ones_like(x0), alpha)
+        seen.extend(coef[:, 0, 0].tolist())
+        return original(xp, tp, logsigma_p, x0, alpha)
+
+    monkeypatch.setattr(backend.model.decoder, "sfm_start", spy)
+    return seen
 
 
 @needs_manifest
-def test_m1_backend_conformance_but_the_seed(m1_exports):
-    """The rest of ``check_backend`` for M1, and the diagnosis of the seed check: every conformance item clamps
-    (Delta > 1), and then another seed gives the same mel."""
+def test_m1_clamped_head_is_seed_independent(m1_exports, tmp_path, monkeypatch):
+    """THESIS ruling, (ii): with Delta > 1 for every item, the start's noise coefficient is 0 in exact arithmetic
+    ((1 - (1 - sigma_min) t~) = sigma~ when Delta clamps), so the mel does not depend on the seed; the rest of
+    ``check_backend`` holds (RNG untouched, order and batch independence, an unknown speaker refused).
+
+    In fp32 the coefficient is the square root of a rounding residue that depends on each item's frame count (the
+    head's frame means), so it lands at 0 or just above (dry run, 2026-12-07, heads t_hat 0.8 / sigma2_hat 0.25 and
+    0.7 / 0.36 at alpha 1: per item 0, 1.7e-4 and 2.1e-4). Checked: every item clamps; every coefficient is below
+    1e-3 (sqrt of a few fp32 ulps at 1); where it is exactly 0 the mel is bitwise the same for seeds 7 and 8 (at
+    least one such item); where it is not, the seed reaches the mel only through that residue (reported, no
+    tolerance). A deviation from "seed-independent" in fp32, reported to CONTRACT; upstream's maths is unchanged."""
     import numpy as np
     from matcha.backend import MatchaBackend
 
@@ -1243,27 +1388,111 @@ def test_m1_backend_conformance_but_the_seed(m1_exports):
     from ro_tts_infer.export import read_export
     from ro_tts_infer.testing import TEXTS
 
-    path = m1_exports("round3_m1")
-    exp = read_export(path)
+    exp = read_export(m1_exports("round3_m1"))
     code = sorted(exp.speaker_ids)[0]
     items = [SynthItem(f"t{k}", t, speaker_id=exp.speaker_row(code), speaker=code) for k, t in enumerate(TEXTS)]
     sampling = SamplingSpec(seed=7, nfe=4, temperature=1.0)  # check_backend's
+    exact = 0
+    for t_hat, sigma2_hat in ((0.8, 0.25), (0.7, 0.36)):
+        path = set_head(m1_exports("round3_m1"), tmp_path / f"clamped-{t_hat}.pt", t_hat, sigma2_hat)
+        backend = MatchaBackend(sfm_alpha=1.0)
+        backend.load(path, device="cpu", dtype="float32")
+        coefs = _noise_coefficients(backend, monkeypatch)
+        torch.manual_seed(1234)
+        before = torch.get_rng_state()
+        a = {o.item_id: o.mel for o in backend.synthesise(items, sampling)}
+        assert torch.equal(before, torch.get_rng_state())
+        other = {o.item_id: o.mel for o in backend.synthesise(items, sampling.model_copy(update={"seed": 8}))}
+        assert len(coefs) == 2 * len(items) and coefs[: len(items)] == coefs[len(items) :]  # per item, not per seed
+        for item, coef in zip(items, coefs, strict=False):
+            for seed in (7, 8):
+                meta = backend.sfm_metadata[item.item_id, seed, 1.0]
+                assert _scaled_sum(meta) > 1 and meta["delta"] > 1, (item.item_id, meta)
+            assert 0 <= coef < 1e-3, coefs
+            if coef == 0:
+                exact += 1
+                assert np.array_equal(a[item.item_id], other[item.item_id])  # seed-independent, bitwise
+        b = {o.item_id: o.mel for o in backend.synthesise(list(reversed(items)), sampling)}
+        alone = {o.item_id: o.mel for o in backend.synthesise(items[1:2], sampling)}
+        assert all(np.array_equal(a[k], b[k]) for k in a) and np.array_equal(a["t1"], alone["t1"])
+        bad = SynthItem("bad", TEXTS[0], speaker_id=exp.n_spks + 5, speaker="ZZZ")
+        with pytest.raises((KeyError, ValueError, IndexError)):
+            list(backend.synthesise([bad], sampling))
+    assert exact >= 1
+
+
+def clamp_seed_report(root: Path) -> dict:
+    """``python tests/test_m1.py clamp-seed <dir>``: for the two clamped heads of the test above, per item the noise
+    coefficient and the largest absolute difference between the seed-7 and seed-8 mels (informational)."""
+    import numpy as np
+    from matcha.backend import MatchaBackend
+    from test_backend import N_SPK, make_export
+
+    from ro_tts_infer.contracts import SamplingSpec, SynthItem
+    from ro_tts_infer.export import read_export
+    from ro_tts_infer.testing import TEXTS
+
+    base = make_export(root, "round1_spk", "experiment=round3_m1", f"data.n_spks={N_SPK}")
+    exp = read_export(base)
+    code = sorted(exp.speaker_ids)[0]
+    items = [SynthItem(f"t{k}", t, speaker_id=exp.speaker_row(code), speaker=code) for k, t in enumerate(TEXTS)]
+    sampling = SamplingSpec(seed=7, nfe=4, temperature=1.0)
+    report = {}
+    for t_hat, sigma2_hat in ((0.8, 0.25), (0.7, 0.36)):
+        backend = MatchaBackend(sfm_alpha=1.0)
+        backend.load(set_head(base, root / f"clamped-{t_hat}.pt", t_hat, sigma2_hat), device="cpu", dtype="float32")
+        with pytest.MonkeyPatch.context() as mp:
+            coefs = _noise_coefficients(backend, mp)
+            a = {o.item_id: o.mel for o in backend.synthesise(items, sampling)}
+            b = {o.item_id: o.mel for o in backend.synthesise(items, sampling.model_copy(update={"seed": 8}))}
+        report[f"t_hat {t_hat}, sigma2_hat {sigma2_hat}"] = {
+            k: {"noise_coefficient": c, "max_abs_mel_diff_seed7_vs_8": float(np.abs(a[k] - b[k]).max())}
+            for k, c in zip(a, coefs, strict=False)
+        }
+    return report
+
+
+@needs_manifest
+def test_m1_backend_alpha_sources_and_metadata(m1_exports, tmp_path):
+    """alpha comes from ``SamplingSpec.alpha`` when present, else ``sfm_alpha``; neither is refused, both different
+    too; a re-synthesis at another alpha (or seed) keeps both records (keys (item_id, seed, alpha)); a new ``load``
+    clears them. alpha must be finite and >= 1 at every entry (NaN, inf, below 1 refused)."""
+    from matcha.backend import MatchaBackend
+
+    from ro_tts_infer.contracts import SamplingSpec, SynthItem
+    from ro_tts_infer.export import read_export
+    from ro_tts_infer.testing import TEXTS
+
+    path = set_head(m1_exports("round3_m1"), tmp_path / "unclamped.pt", t_hat=0.2, sigma2_hat=0.01)
+    code = sorted(read_export(path).speaker_ids)[0]
+    item = SynthItem("rotts-0001", TEXTS[1], speaker=code)
+    spec = _sampling_with_alpha()
     backend = MatchaBackend()
     backend.load(path, device="cpu", dtype="float32")
-    assert backend.output == "mel" and backend.native_sr == 22050
-    torch.manual_seed(1234)
-    before = torch.get_rng_state()
-    a = {o.item_id: o.mel for o in backend.synthesise(items, sampling)}
-    assert torch.equal(before, torch.get_rng_state())
-    b = {o.item_id: o.mel for o in backend.synthesise(list(reversed(items)), sampling)}
-    alone = {o.item_id: o.mel for o in backend.synthesise(items[1:2], sampling)}
-    assert all(np.array_equal(a[k], b[k]) for k in a) and np.array_equal(a["t1"], alone["t1"])
-    assert all(backend.sfm_metadata[k]["delta"] > 1 for k in a)  # the diagnosis
-    other = {o.item_id: o.mel for o in backend.synthesise(items[:1], sampling.model_copy(update={"seed": 8}))}
-    assert np.array_equal(a["t0"], other["t0"])
-    bad = SynthItem("bad", TEXTS[0], speaker_id=exp.n_spks + 5, speaker="ZZZ")
-    with pytest.raises((KeyError, ValueError, IndexError)):
-        list(backend.synthesise([bad], sampling))
+    with pytest.raises(ValueError, match="needs its alpha"):
+        _mel(backend, item, spec(seed=7, nfe=4, temperature=0.667))
+    mels = {alpha: _mel(backend, item, spec(seed=7, nfe=4, temperature=0.667, alpha=alpha)) for alpha in (1.0, 2.5)}
+    _mel(backend, item, spec(seed=8, nfe=4, temperature=0.667, alpha=1.0))
+    assert set(backend.sfm_metadata) == {("rotts-0001", 7, 1.0), ("rotts-0001", 7, 2.5), ("rotts-0001", 8, 1.0)}
+    meta = backend.sfm_metadata
+    assert meta["rotts-0001", 7, 2.5]["alpha"] == 2.5
+    assert _scaled_sum(meta["rotts-0001", 7, 1.0]) < _scaled_sum(meta["rotts-0001", 7, 2.5]) < 1  # 0.3 and 0.75
+    assert meta["rotts-0001", 7, 1.0]["t_tilde"] < meta["rotts-0001", 7, 2.5]["t_tilde"]  # alpha t_hat, no clamp
+    assert not (mels[1.0].shape == mels[2.5].shape and (mels[1.0] == mels[2.5]).all())
+    for bad in (float("nan"), float("inf"), 0.5):
+        with pytest.raises(ValueError, match="finite alpha >= 1"):
+            _mel(backend, item, spec(seed=7, nfe=4, temperature=0.667, alpha=bad))
+    pinned = MatchaBackend(sfm_alpha=1.0)
+    pinned.load(path, device="cpu", dtype="float32")
+    same = _mel(pinned, item, SamplingSpec(seed=7, nfe=4, temperature=0.667))
+    assert same.shape == mels[1.0].shape and (same == mels[1.0]).all()
+    with pytest.raises(ValueError, match="!= MatchaBackend"):
+        _mel(pinned, item, spec(seed=7, nfe=4, temperature=0.667, alpha=2.5))
+    pinned.load(path, device="cpu", dtype="float32")
+    assert pinned.sfm_metadata == {}
+    for bad in (float("nan"), float("inf"), float("-inf"), 0.5, True):
+        with pytest.raises(ValueError, match="finite alpha >= 1"):
+            MatchaBackend(sfm_alpha=bad)
 
 
 # === Config ========================================================================================================
@@ -1483,6 +1712,10 @@ if __name__ == "__main__":
         print(
             json.dumps({"max_abs_diff_per_item": d.tolist(), "bitwise": bool(torch.equal(batch * mask, single * mask))})
         )
+    elif mode == "clamp-seed":
+        print(json.dumps(clamp_seed_report(Path(sys.argv[2])), indent=1))
+    elif mode == "legacy-refusals":
+        print(json.dumps(legacy_refusals()))
     elif mode == "numerics":
         print(json.dumps(_numerics(), indent=1))
     else:

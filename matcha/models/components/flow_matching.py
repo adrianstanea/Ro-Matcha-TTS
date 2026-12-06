@@ -1,3 +1,4 @@
+import math
 from abc import ABC
 
 import torch
@@ -7,6 +8,14 @@ from matcha.models.components.decoder import Decoder
 from matcha.utils.pylogger import get_pylogger
 
 log = get_pylogger(__name__)
+
+
+def check_sfm_alpha(alpha) -> float:
+    """SFM's inference scale as a float: finite and >= 1 (arXiv:2505.12226 §3.2.3); NaN, inf, below 1 and bools are
+    refused. The one check for the model, ``sfm_start`` and ``matcha.backend``."""
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (math.isfinite(alpha) and alpha >= 1):
+        raise ValueError(f"SFM needs a finite alpha >= 1 (arXiv:2505.12226 §3.2.3), got {alpha!r}")
+    return float(alpha)
 
 
 class BASECFM(torch.nn.Module, ABC):
@@ -211,8 +220,7 @@ class BASECFM(torch.nn.Module, ABC):
         sigma_min) t_hat), 1); t_hat, X_h <- alpha x / Delta; sigma2_hat <- alpha^2 sigma2_hat / Delta^2; the start
         X_t~ = sqrt(max((1 - (1 - sigma_min) t~)^2 - sigma2~, 0)) x0 + X_h~. Returns (X_t~, t~, info) with t~ (B, 1, 1)
         and info's per-item (B,) tensors ``t_hat``, ``sigma2_hat``, ``t_tilde``, ``delta``."""
-        if alpha < 1:
-            raise ValueError(f"SFM needs alpha >= 1 (arXiv:2505.12226 §3.2.3), got {alpha}")
+        alpha = check_sfm_alpha(alpha)
         sigma_p = torch.exp(logsigma_p)
         info = {"t_hat": tp.reshape(-1), "sigma2_hat": sigma_p.reshape(-1)}
         delta = torch.clamp(alpha * (torch.sqrt(sigma_p) + (1 - self.sigma_min) * tp), min=1.0)

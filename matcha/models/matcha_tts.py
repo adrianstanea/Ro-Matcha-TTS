@@ -8,7 +8,7 @@ import torch.nn.functional as F
 import matcha.utils.monotonic_align as monotonic_align  # pylint: disable=consider-using-from-import
 from matcha import utils
 from matcha.models.baselightningmodule import BaseLightningClass
-from matcha.models.components.flow_matching import CFM
+from matcha.models.components.flow_matching import CFM, check_sfm_alpha
 from matcha.models.components.text_encoder import TextEncoder
 from matcha.utils.model import (
     denormalize,
@@ -231,8 +231,9 @@ class MatchaTTS(BaseLightningClass):  # 🍵
                 the CPU in float32) instead of the global RNG. None (the default) is unchanged.
             word_feats, word_idx (torch.Tensor, optional): H3.1 word features (B, max_words + 1, dim) with the zero
                 row 0, and each token's row (B, max_text_length); required exactly when the model has them.
-            alpha (float, optional): M1 only, SFM's inference scale (>= 1; None means 1). Refused for every other
-                arm, M1-abl included. M1 requires ``generator``.
+            alpha (float, optional): M1 only, SFM's inference scale (finite, >= 1), required: there is no default
+                (THESIS ruling, research/35 §5.2). Refused for every other arm, M1-abl included. M1 also requires
+                ``generator``.
 
         M1 / M1-abl: the decoder starts from the head's X_h (M1: SFM's start state at t~, ``BASECFM.sample_sfm``;
         M1-abl: R1-spk's ``CFM.forward`` with mu := X_h), and ``encoder_outputs`` is the coarse mel X_g. M1 adds
@@ -265,6 +266,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             raise ValueError("alpha is M1's (SFM) inference scale; this model takes none (M1-abl gets no alpha)")
         if self.sfm == "sfm" and generator is None:
             raise ValueError("M1 synthesis draws its noise from generator (item_seed); got none")
+        if self.sfm == "sfm" and alpha is None:
+            raise ValueError("M1 synthesis needs an explicit alpha (SFM's inference scale, >= 1); there is no default")
 
         # Get encoder_outputs `mu_x` and log-scaled token durations `logw` (M1: and the phone-rate output `h`)
         mu_x, logw, x_mask, h = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
@@ -293,7 +296,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             x_g, xp, tp, logsigma_p = self._smooth(h, attn, y_mask)
             encoder_outputs = x_g[:, :, :y_max_length]
             if self.sfm == "sfm":
-                a = 1.0 if alpha is None else float(alpha)
+                a = check_sfm_alpha(alpha)
                 decoder_outputs, sfm_info = self.decoder.sample_sfm(
                     xp, tp, logsigma_p, y_mask, n_timesteps, temperature, a, generator, spks=spks
                 )
