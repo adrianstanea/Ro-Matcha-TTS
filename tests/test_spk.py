@@ -43,6 +43,8 @@ Gates (brief §6; tolerances: bitwise unless stated):
 - **A0-A3 (CPU part).** B and C through the engine: two uninterrupted 8-step runs match bit for bit in every logged
   value (``spk/xref_digest``, ``spk/norm`` and C's ``spk/res_norm`` included) and in the final training state; runs
   stopped after step 3 (mid-epoch) and step 6 (epoch boundary, right after a validation) and resumed match control A.
+  Under ``MATCHA_TEST_DEVICE=cuda`` (the V100 P-gate, tests/test_spk_pgate.py) the same runs train with fp16 AMP +
+  GradScaler and also check one GPU per run segment and the final GradScaler state (the CPU checks are unchanged).
 - **K-isolation (fork side).** (a) The adaptation export's row 4 of ``spk_ref_table`` equals ``normalize(mean ê)``
   recomputed from the cache over exactly the ``adapt_bas_10`` ids, bitwise, and its ``spk_ref.rows.bas.ids_sha256`` is
   that list's. (b) With an access-logging store and dataset, a 2-step adaptation run plus its export read no
@@ -1110,7 +1112,7 @@ def _final(root: Path, step: int = STEPS) -> dict:
     ckpts = _dir(root) / "checkpoints"
     last = json.loads((ckpts / "manifest.json").read_text())["generations"][-1]
     assert last["step"] == step
-    return torch.load(ckpts / last["file"], weights_only=True)
+    return torch.load(ckpts / last["file"], map_location="cpu", weights_only=True)
 
 
 def _same(a, b) -> bool:
@@ -1125,6 +1127,17 @@ def _same(a, b) -> bool:
 
 def _status(root: Path) -> str:
     return json.loads((_dir(root) / "status.json").read_text())["state"]
+
+
+def _gpus_per_segment(root: Path) -> set:
+    return {s["n_gpus"] for s in json.loads((_dir(root) / "segments.json").read_text())}
+
+
+def _check_cuda_run(root: Path, final: dict, rows: list[dict]) -> None:
+    """MATCHA_TEST_DEVICE=cuda (the V100 P-gate): every run segment used one GPU, and the final GradScaler state exists
+    and holds the last logged AMP scale (fp16 AMP + GradScaler, as the engine trains). Not called on the CPU."""
+    assert _gpus_per_segment(root) == {1}
+    assert final["scaler"] is not None and final["scaler"]["scale"] == [r for r in rows if "loss" in r][-1]["amp_scale"]
 
 
 def _resume_overrides(arm: str, c: SimpleNamespace) -> list[str]:
@@ -1161,6 +1174,8 @@ def test_a0_controls_match_bitwise(controls, arm):
     assert all(_same(fa[k], fb[k]) for k in TRAINING_STATE)
     assert fa["adapter"]["spk_ref"]["cache_manifest_sha256"]
     assert _status(a) == "finished"
+    if DEVICE == "cuda":
+        _check_cuda_run(a, fa, rows)
 
 
 @pytest.mark.parametrize("stop_at", STOPS, ids=["mid-epoch", "epoch-boundary"])
@@ -1176,6 +1191,8 @@ def test_a1_a3_resume_matches_uninterrupted(corpus, controls, tmp_path, arm, sto
     assert [r["spk/xref_digest"] for r in got if "loss" in r] == [r["spk/xref_digest"] for r in ref if "loss" in r]
     a, b = _final(controls[arm][0]), _final(tmp_path)
     assert all(_same(a[k], b[k]) for k in TRAINING_STATE)
+    if DEVICE == "cuda":
+        _check_cuda_run(tmp_path, b, got)
 
 
 def _engine_overrides(arm: str, c: SimpleNamespace) -> list[str]:
