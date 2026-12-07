@@ -14,8 +14,11 @@ is ``smoke-matcha``, as scripts/m1_smoke.py; ``engine.experiment=null`` among th
 the same container), the P4 baseline: R1-spk (``experiment=round1_spk``, the same seed and overrides, no E cache) for
 ``--baseline-steps`` steps (default: ``--steps``, so both step times come from the same window), tracked exactly when
 the arm is (both then log every step to the same MLflow server, so the step-time ratio carries no logging bias), in
-``<out>/baseline_round1_spk``. Nothing is synthesised, and no RoTTS-Eval/Dev data or feature is read: an override
-naming RoTTS data is refused; nothing is written into the E cache.
+``<out>/baseline_round1_spk``. Nothing is synthesised, and no RoTTS-Eval/Dev data or feature is read: every ``data.*``
+and ``hydra.*`` override is refused (``RESERVED``), so both runs read the manifests their experiment composes, and the
+verdict checks that these are the Round 1 SWARA train and val manifests of ``configs/data/swara_round1.yaml`` (REVIEW
+collab/review d8d3008 low (2): a substring match on "rotts" missed a renamed path); nothing is written into the E
+cache.
 
 The verdict (one JSON line, also written to ``<out>/spk_smoke.json``, for a failed run too) is PASS only if:
 
@@ -30,6 +33,8 @@ The verdict (one JSON line, also written to ``<out>/spk_smoke.json``, for a fail
   init seed, then the adapter): ``spk_proj.weight`` moved, ``spk_emb.weight`` did not (built and unused: no gradient,
   Adam without weight decay), the buffer ``spk_ref_table`` is the init's bitwise, and C's ``spk_res`` moved;
 - the P4 records were taken: the baseline run exited 0 and finished at ``--baseline-steps``, and both step times exist;
+- data: the ``train_filelist_path`` and ``valid_filelist_path`` in both runs' ``config.json`` are the Round 1 ones
+  (``configs/data/swara_round1.yaml``);
 - when tracked: the arm's MLflow run (from ``<out>/run/run.json``) got the tags and metrics below.
 
 Reported, not pass/fail:
@@ -81,8 +86,11 @@ EXPERIMENT = "smoke-matcha"
 UNTRACKED = "engine.experiment=null"
 RESERVED = ("seed", "experiment", "engine.run_dir", "engine.max_steps", "engine.log_every", "engine.save_every",
             "engine.seed", "engine.stop_after_step", "engine.validation_every", "engine.experiment", "model.spk_enc",
-            "data.spk_emb", "run_root", "run_label")  # fmt: skip
+            "data", "hydra", "run_root", "run_label")  # fmt: skip
+# data: every data.* key (the manifests among them, so no RoTTS data); hydra: its config search path and groups
 GROUPS = ("data", "model", "adapt", "engine")  # whole config groups: they would swap the data or the model
+ROUND1_DATA = ROOT / "configs" / "data" / "swara_round1.yaml"  # the only manifests a smoke may train or validate on
+MANIFEST_KEYS = ("train_filelist_path", "valid_filelist_path")
 VALIDATE_EVERY = 500
 MAX_SKIPPED = 0.05  # fraction of the steps the GradScaler may skip (pass/fail, as scripts/m1_smoke.py)
 MIN_AMP_SCALE = 1.0
@@ -310,8 +318,28 @@ def check(args, code, peak, base_code, base_peak):
         "baseline_method": baseline_method(args),
     }
     ok = ok and base_ok and base_code == 0 and ratio is not None
+    data = {"round1": round1_manifests(), "run": data_check(run_dir)}
+    data["baseline"] = data_check(args.out / "baseline_round1_spk")
+    result["data"] = data
+    ok = ok and data["run"]["ok"] and data["baseline"]["ok"]
     result["last_row"] = {k: v for k, v in train_rows[-1].items() if k != "time"} if train_rows else None
     return result | {"verdict": "PASS" if ok else "FAIL"}
+
+
+def round1_manifests() -> dict:
+    """The Round 1 SWARA train and val manifests, as ``configs/data/swara_round1.yaml`` names them."""
+    import yaml  # pylint: disable=import-outside-toplevel
+
+    d = yaml.safe_load(ROUND1_DATA.read_text(encoding="utf-8"))
+    return {k: d[k] for k in MANIFEST_KEYS}
+
+
+def data_check(run_dir) -> dict:
+    """The manifests a run trained and validated on (its ``config.json``); ``ok`` only when they are Round 1's."""
+    cfg_path = run_dir / "config.json"
+    data = json.loads(cfg_path.read_text(encoding="utf-8")).get("data", {}) if cfg_path.exists() else {}
+    got, want = {k: data.get(k) for k in MANIFEST_KEYS}, round1_manifests()
+    return {"manifests": got, "ok": got == want}
 
 
 def baseline_method(args) -> str:
@@ -400,15 +428,12 @@ def main():
         sys.exit("--steps and --baseline-steps must be at least 2 (a step time needs two rows)")
     tracked = UNTRACKED not in overrides
     overrides = [o for o in overrides if o != UNTRACKED]
-    keys = {o: o.lstrip("+~").split("=", 1)[0] for o in overrides}
+    keys = {o: o.lstrip("+~").split("=", 1)[0].replace("/", ".") for o in overrides}  # group/sub=... as group.sub
     reserved = [o for o, k in keys.items() if k in GROUPS or any(k == r or k.startswith(r + ".") for r in RESERVED)]
     if reserved:
         sys.exit(
             f"overrides {reserved} would change what the checks assume; use the flags ({UNTRACKED} alone is taken)"
         )
-    rotts = [o for o in overrides if "rotts" in o.lower()]
-    if rotts:
-        sys.exit(f"overrides {rotts} name RoTTS data: the smoke trains and validates on the Round 1 SWARA splits only")
     if tracked and not os.environ.get("MLFLOW_TRACKING_URI"):
         sys.exit(f"MLFLOW_TRACKING_URI is unset: pass {UNTRACKED} to run untracked")
     if args.cache.name != "MANIFEST.json" or not args.cache.is_absolute():
