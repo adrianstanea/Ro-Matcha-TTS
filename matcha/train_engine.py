@@ -88,14 +88,16 @@ def speaker_encoder(cfg: MatchaRunConfig, speakers: SpeakerMap) -> SpkRun:
     gets its table rows and x_ref pools from its train manifest; an adaptation reads only its K-set's embeddings (ē_K),
     and refuses a base that records another cache (the base's ``spk_ref``)."""
     data = cfg.data
-    store = SpkEmbStore.load(data.spk_emb.cache, data.spk_emb.sha256, cfg.model.spk_enc.encoder)
     path = Path(data.train_filelist_path)
     rows = [r.model_dump() for r in read_manifest_rows(path)]
     if cfg.engine.init_from is None:
+        store = SpkEmbStore.load(data.spk_emb.cache, data.spk_emb.sha256, cfg.model.spk_enc.encoder)
         return prepare(store, rows, speakers, train_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     base_meta = spk_meta_of(base_state(cfg))
     if base_meta is None:
         raise ValueError(f"init_from {cfg.engine.init_from} records no spk_ref: not a base of an SPK arm")
+    k_set = [r["id"] for r in rows]  # K-isolation: no other embedding of the speaker is kept (brief §6)
+    store = SpkEmbStore.load(data.spk_emb.cache, data.spk_emb.sha256, cfg.model.spk_enc.encoder, only_ids=k_set)
     return prepare(store, rows, speakers, base_meta=base_meta)
 
 
@@ -183,6 +185,27 @@ def build_engine(cfg: MatchaRunConfig, adapter_cls: type[MatchaAdapter] = Matcha
     )
     tags["init_sha256"] = engine.identity.get("init_from_sha256") or "none"  # MLflow opens in fit()
     return engine
+
+
+def k0_parts(overrides: list[str]):
+    """The pieces of the K = 0 export (SPK brief §3.6, F7) for the umbrella's ``scripts/spk_k0_export.py`` (its
+    ``--parts`` default): ``(EngineConfig, adapter, identity, resolved config)`` of the ``adapt=<s>_10`` run the Hydra
+    ``overrides`` name, built as :func:`build_engine` builds them, without the data loaders (the identity hashes the
+    K-set manifest; the adapter's set-up reads only the K-set's embeddings)."""
+    from hydra import compose, initialize_config_dir  # pylint: disable=import-outside-toplevel
+
+    from ro_tts_train import run_identity  # pylint: disable=import-outside-toplevel
+
+    with initialize_config_dir(config_dir=str(ROOT / "configs"), version_base="1.3"):
+        cfg = load_config(compose("train_engine.yaml", overrides=list(overrides)))
+    if cfg.model.spk_enc is None or cfg.engine.init_from is None:
+        raise ValueError(
+            f"arm {cfg.arm}: the K = 0 export is of an SPK adaptation (model.spk_enc and engine.init_from)"
+        )
+    speakers = speaker_map(cfg)
+    adapter = MatchaAdapter(cfg, speakers=speakers, spk=speaker_encoder(cfg, speakers))
+    identity = run_identity(cfg.identity_config(speakers.state()), str(ROOT), cfg.data.train_filelist_path)
+    return cfg.engine_config(), adapter, identity, cfg.model_dump(mode="json", by_alias=True)
 
 
 # Process exit code per Engine.fit() result: the queue records exit 0 as done and starts --after stages, so a

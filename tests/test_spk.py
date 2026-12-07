@@ -12,9 +12,11 @@ phoneme strings, random 192-d "embeddings"); no corpus audio, text, embedding ca
 fixture has the brief's §3.3 layout: one ``EmbeddingSet`` per split (``<split>.emb.npz`` with ``ids``,
 ``audio_sha256``, ``speakers`` and the raw (N, 192) fp32 ``emb``, plus ``<split>.emb.npz.judge.json``, as
 ``ro_tts_eval.speaker.EmbeddingSet.save`` writes them) and a ``MANIFEST.json`` whose sha256 is ``data.spk_emb.sha256``.
-The MANIFEST schema is this fork's reading of §3.3 (the extraction script is the umbrella's): ``splits`` maps each
-split to ``{file, sha256 (of the npz), record (the judge record), manifest_sha256 (of its source JSONL)}``; other
-top-level keys (threads, hyperparams sha256, image digest) are carried, not interpreted.
+The MANIFEST is the umbrella writer's (``scripts/spk/extract_spk_emb.py`` on ``contract/spk-engine`` c3c2665, format
+``ro_tts.spk_emb/1``): top-level ``format``, ``encoder`` (``model.spk_enc.encoder``), ``revision`` and ``splits``, each
+split ``{file, sha256 (of the npz), judge_file, judge_sha256, judge (the judge record), n, speakers, source_manifest,
+source_manifest_sha256}``; its other keys are carried, not interpreted. ``ids_sha256`` is ``spk_cache.ids_sha256``'s
+rule (sha256 of the sorted ids joined by a newline).
 
 Gates (brief §6; tolerances: bitwise unless stated):
 
@@ -46,8 +48,10 @@ Gates (brief §6; tolerances: bitwise unless stated):
   that list's. (b) With an access-logging store and dataset, a 2-step adaptation run plus its export read no
   embedding of the adaptation speaker outside the K-set, and audio only of the K-set and of the base speakers' val
   items. (d) The x_ref pools are exactly the train manifest's ids per speaker: no val or adaptation id can be drawn.
-  The K = 0 half of (b), (c) and the EVAL reference-id half of (d) need the umbrella's ``scripts/spk_k0_export.py``
-  and EVAL's list: not here.
+  (c) fork side: the model the K = 0 export is built from (``matcha.train_engine.k0_parts``, the pieces the
+  umbrella's ``scripts/spk_k0_export.py`` takes, through its check_init / set_seed / build_model / init_weights path)
+  equals the ``bas_10`` adaptation engine's model before its first optimiser step, bitwise, and its set-up keeps only
+  the K-set's embeddings. The script itself and the EVAL reference-id half of (d) are the umbrella's.
 - **Routing.** B: ``spk_emb`` gets no gradient, ``spk_proj`` gets a non-zero one from the prior and from the flow
   loss, ``dur_loss`` alone reaches no speaker parameter. C: the ``spk_res`` rows of the batch's speakers get non-zero
   gradients, the others zero.
@@ -216,8 +220,11 @@ def save_embedding_set(path: Path, ids, hashes, speakers, emb: np.ndarray, recor
     Path(f"{path}.judge.json").write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
 
 
-def write_cache(cache: Path, splits: dict, manifests: dict, embs: dict, record: dict | None = None) -> Path:
-    """The §3.3 cache: per split an EmbeddingSet (rows sorted by id, as ``embed`` sorts them) and MANIFEST.json."""
+def write_cache(
+    cache: Path, splits: dict, manifests: dict, embs: dict, record: dict | None = None, encoder: str = "sb_ecapa"
+) -> Path:
+    """The §3.3 cache in the umbrella writer's format: per split an EmbeddingSet (rows sorted by id, as ``embed`` sorts
+    them) and MANIFEST.json."""
     cache.mkdir(parents=True, exist_ok=True)
     record = record or ecapa_record()
     entries = {}
@@ -232,16 +239,24 @@ def write_cache(cache: Path, splits: dict, manifests: dict, embs: dict, record: 
             embs[name][order].astype(np.float32),
             record,
         )
+        judge = Path(f"{npz}.judge.json")
         entries[name] = {
             "file": npz.name,
             "sha256": _sha_bytes(npz.read_bytes()),
-            "record": record,
-            "manifest_sha256": _sha_bytes(Path(manifests[name]).read_bytes()),
+            "judge_file": judge.name,
+            "judge_sha256": _sha_bytes(judge.read_bytes()),
+            "judge": record,
+            "n": len(rows),
+            "speakers": dict(sorted(Counter(r["speaker"] for r in rows).items())),
+            "source_manifest": str(manifests[name]),
+            "source_manifest_sha256": _sha_bytes(Path(manifests[name]).read_bytes()),
         }
+    revision = ECAPA["revision"] if encoder == "sb_ecapa" else CAMPP_SHA256
     manifest = {
-        "format": "ro_tts.spk_emb/1", "threads": 1, "speechbrain": "1.1.2",
+        "format": "ro_tts.spk_emb/1", "encoder": encoder, "revision": revision, "threads": 1, "speechbrain": "1.1.2",
         "hyperparams_sha256": "6f78854fa04ba59e761437b76a2575d3aba5e5016de3e9b69f0c9a5077fb1a41",
-        "image_digest": "sha256:test", "splits": entries,
+        "image_id": "sha256:test", "code_commit": "test", "emb_dim": 192, "stored": "raw", "splits": entries,
+        "subsets": {},
     }  # fmt: skip
     path = cache / "MANIFEST.json"
     path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
@@ -492,6 +507,11 @@ def test_d0b_table_rows_are_renormalised_train_means(corpus, arm):
     assert m.spk_ref_table.dtype == torch.float32 and m.spk_ref_table.shape == (len(BASE), 192)
 
 
+def test_ids_sha256_is_spk_caches_rule():
+    # scripts/spk/spk_cache.py (contract/spk-engine c3c2665): sha256 of the sorted ids joined by "\n", UTF-8
+    assert ids_sha256(["b-2", "a-1", "c-3"]) == hashlib.sha256(b"a-1\nb-2\nc-3").hexdigest()
+
+
 def test_speaker_mean_is_the_sorted_sequential_rule():
     g = torch.Generator().manual_seed(3)
     v = torch.nn.functional.normalize(torch.randn(37, 192, generator=g), dim=1)
@@ -631,6 +651,27 @@ def test_x_iii_selection_leaves_every_rng_unchanged(corpus, engine_hook):
     assert all(torch.equal(a, b) for a, b in zip(cuda, torch.cuda.get_rng_state_all() if cuda else [], strict=True))
 
 
+def test_x_adapter_draws_at_the_engines_step(corpus):
+    """The adapter's x_ref is the formula's at the step ``begin_step`` gave: the same items get other refs at other
+    steps (a draw keyed on a fixed or stale step fails here), and their ê are the store's."""
+    _, ad, _, _, _ = build("round3_spk_enc", corpus, *TINY)
+    batch = fixed_batch(corpus)
+    pools = _pools(corpus.rows["train"], {s: i for i, s in enumerate(BASE)})
+    seen = set()
+    for step in (0, 1, 2, 7, 1000):
+        ad.begin_step(step)
+        out = ad.add_spk_ref(batch)
+        want = []
+        for uid, s in zip(batch["ids"], batch["spks"].tolist(), strict=True):
+            pool = pools[s]
+            p, k = pool.index(uid), _formula_k(SEED, step, uid, len(pool))
+            want.append(pool[k + (k >= p)])
+        assert out["spk_ref_ids"] == want, step
+        assert torch.equal(out["spk_ref"], ad.spk.store.vectors(want))
+        seen.add(tuple(want))
+    assert len(seen) > 1
+
+
 def test_x_iv_use_counts_over_one_epoch_informational(capsys):
     pools = {s: tuple(f"spk{s}-{k:03d}" for k in range(60)) for s in range(4)}
     sampler = XRefSampler(pools)
@@ -728,6 +769,32 @@ def test_spk_ref_is_refused_without_the_speaker_encoder(corpus):
         _forward(m, fixed_batch(corpus), fixed_ref())
 
 
+@pytest.mark.parametrize("arm", list(SPK))
+def test_training_step_conditions_on_the_drawn_x_ref(corpus, arm):
+    """The adapter's loss is the model's with ``spk_ref`` = ê of the step's x_ref draws (the batch reaches the model
+    through ``get_losses``), not the table-row loss."""
+    _, ad, m, _, _ = build(arm, corpus, *TINY)
+    m.train()
+    batch = fixed_batch(corpus)
+    ad.begin_step(5)
+    torch.manual_seed(9)
+    loss, logs = ad.training_step(m, batch)
+    ref = ad.add_spk_ref(batch)["spk_ref"]
+    torch.manual_seed(9)
+    want = sum(_forward(m, batch, ref))
+    torch.manual_seed(9)
+    table = sum(_forward(m, batch, None))
+    assert torch.equal(loss, want) and not torch.equal(loss, table)
+    assert logs["spk/xref_digest"] == xref_digest(ad.add_spk_ref(batch)["spk_ref_ids"])
+
+
+def test_training_step_needs_the_spk_set_up(corpus):
+    cfg, ad = setup_arm("round3_spk_enc", corpus)
+    bare = MatchaAdapter(cfg, speakers=ad.speakers)  # no table, no x_ref: training would condition on P(0)
+    with pytest.raises(RuntimeError, match="spk="):
+        bare.training_step(ad.build_model(), fixed_batch(corpus))
+
+
 def test_training_step_needs_begin_step(corpus):
     _, ad, m, _, _ = build("round3_spk_enc", corpus, *TINY)
     with pytest.raises(RuntimeError, match="begin_step"):
@@ -756,7 +823,21 @@ def test_store_loads_normalises_and_checks_rows(corpus):
         store.vectors(["nope"])
 
 
-def _variant(tmp_path: Path, c: SimpleNamespace, *, emb=None, record=None, tweak=None) -> tuple[Path, str]:
+def test_store_with_only_ids_keeps_only_those(corpus):
+    k_ids = sorted(r["id"] for r in corpus.rows["adapt_bas_10"])
+    store = SpkEmbStore.load(str(corpus.manifest), corpus.sha256, "sb_ecapa", only_ids=k_ids)
+    assert store.ids == frozenset(k_ids) and set(store.splits) == {"adapt_bas_950"}
+    assert torch.equal(store.vectors(k_ids), _cache_vectors(corpus, "adapt_bas_950", k_ids))
+    others = sorted({r["id"] for r in corpus.rows["adapt_bas_950"]} - set(k_ids))
+    with pytest.raises(KeyError):
+        store.vectors(others[:1])
+    with pytest.raises(KeyError, match="nope"):
+        SpkEmbStore.load(str(corpus.manifest), corpus.sha256, "sb_ecapa", only_ids=[*k_ids, "nope"])
+
+
+def _variant(
+    tmp_path: Path, c: SimpleNamespace, *, emb=None, record=None, tweak=None, encoder="sb_ecapa"
+) -> tuple[Path, str]:
     """A copy of the corpus cache with one change; returns (MANIFEST path, its sha256)."""
     splits = {k: c.rows[k] for k in ("train", "val", "adapt_bas_950")}
     embs = {}
@@ -766,7 +847,7 @@ def _variant(tmp_path: Path, c: SimpleNamespace, *, emb=None, record=None, tweak
         embs[k] = np.stack([z["emb"][where[r["id"]]] for r in splits[k]])
     if emb is not None:
         embs = emb(embs)
-    path = write_cache(tmp_path / "cache", splits, c.files, embs, record)
+    path = write_cache(tmp_path / "cache", splits, c.files, embs, record, encoder)
     if tweak is not None:
         tweak(path.parent)
     return path, _sha_bytes(path.read_bytes())
@@ -784,6 +865,10 @@ def _rewrite_manifest(cache: Path, edit) -> None:
         ("manifest_sha256", "MANIFEST"),
         ("npz_changed", "npz"),
         ("record_differs", "record"),
+        ("manifest_judge_differs", "differs from MANIFEST"),
+        ("format", "format"),
+        ("manifest_encoder", "encoder/revision"),
+        ("manifest_revision", "encoder/revision"),
         ("wrong_revision", "revision"),
         ("campplus_wanted", "revision|file_sha256|campplus"),
         ("dim_256", "192"),
@@ -810,6 +895,14 @@ def test_store_refusals(corpus, tmp_path, case, match):
         kw["tweak"] = lambda d: Path(f"{d / 'train.emb.npz'}.judge.json").write_text(
             json.dumps(ecapa_record() | {"device": "cuda"})
         )
+    elif case == "manifest_judge_differs":  # judge.json untouched (its sha256 holds), the MANIFEST's copy edited
+        kw["tweak"] = lambda d: _rewrite_manifest(d, lambda m: m["splits"]["train"]["judge"].update(device="cuda"))
+    elif case == "format":
+        kw["tweak"] = lambda d: _rewrite_manifest(d, lambda m: m.update(format="ro_tts.spk_emb/0"))
+    elif case == "manifest_encoder":
+        kw["tweak"] = lambda d: _rewrite_manifest(d, lambda m: m.update(encoder="campplus_zh"))
+    elif case == "manifest_revision":
+        kw["tweak"] = lambda d: _rewrite_manifest(d, lambda m: m.update(revision="1" * 40))
     elif case == "pickled_ids":
 
         def pickled(d):
@@ -832,7 +925,7 @@ def test_store_refusals(corpus, tmp_path, case, match):
 
 def test_store_accepts_a_campplus_cache_for_the_fallback(corpus, tmp_path):
     record = {"encoder": "campplus_zh", "file_sha256": CAMPP_SHA256, "resampler_id": "soxr-0.5.0.post1-VHQ-16000"}
-    path, sha = _variant(tmp_path, corpus, record=record)
+    path, sha = _variant(tmp_path, corpus, record=record, encoder="campplus_zh")
     store = SpkEmbStore.load(str(path), sha, "campplus_zh")
     assert store.revision == CAMPP_SHA256
     with pytest.raises(ValueError):
@@ -1150,12 +1243,18 @@ def test_k_isolation_a_export_row_and_ids_sha256(corpus, engine_runs, arm):
 
 @pytest.mark.parametrize("arm", list(SPK))
 def test_k_isolation_b_adaptation_reads_only_the_k_set(corpus, engine_runs, arm, tmp_path, monkeypatch):
+    from matcha import spk_ref
     from matcha.data.text_mel_datamodule import TextMelDataset
     from matcha.train_engine import build_engine
 
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
-    embeddings, audio = [], []
-    vectors, get_mel = SpkEmbStore.vectors, TextMelDataset.get_mel
+    embeddings, audio, loaded = [], [], []
+    vectors, get_mel, load_split = SpkEmbStore.vectors, TextMelDataset.get_mel, spk_ref._load_split
+
+    def logged_load_split(*args, **kwargs):
+        out = load_split(*args, **kwargs)
+        loaded.extend(out[0] if out is not None else ())  # the ids whose embeddings the store keeps
+        return out
 
     def logged_vectors(self, ids):
         embeddings.extend(ids)
@@ -1167,6 +1266,7 @@ def test_k_isolation_b_adaptation_reads_only_the_k_set(corpus, engine_runs, arm,
 
     monkeypatch.setattr(SpkEmbStore, "vectors", logged_vectors)
     monkeypatch.setattr(TextMelDataset, "get_mel", logged_get_mel)
+    monkeypatch.setattr(spk_ref, "_load_split", logged_load_split)
     over = _adapt_overrides(arm, corpus, _dir(engine_runs[arm].base))
     cfg = compose(*over, f"run_root={tmp_path}", "run_label=run", "compile=false", "engine.mixed_precision=no")
     engine = build_engine(cfg)
@@ -1174,12 +1274,45 @@ def test_k_isolation_b_adaptation_reads_only_the_k_set(corpus, engine_runs, arm,
     assert (_dir(tmp_path) / "exports" / "index.json").exists()
     k_ids = {r["id"] for r in corpus.rows["adapt_bas_10"]}
     assert set(embeddings) == k_ids  # every embedding read is a K-set row
+    assert sorted(loaded) == sorted(k_ids) and engine.adapter.spk.store.ids == k_ids  # and the only ones loaded
     k_audio = {r["audio"] for r in corpus.rows["adapt_bas_10"]}
     val_audio = {r["audio"] for r in corpus.rows["val"]}
     assert audio and set(audio) <= k_audio | val_audio
     assert {a for a in audio if a in k_audio} == k_audio  # the training reads are the K-set's
     adapt_pool = {r["audio"] for r in corpus.rows["adapt_bas_950"]}
     assert not (set(audio) & (adapt_pool - k_audio))
+
+
+@pytest.mark.parametrize("arm", list(SPK))
+def test_k_isolation_c_k0_parts_build_the_adaptation_start(corpus, engine_runs, arm, tmp_path, monkeypatch):
+    """The K = 0 export's model, built from ``k0_parts`` the way ``scripts/spk_k0_export.py`` builds it
+    (contract/spk-engine c3c2665: check_init, set_seed(effective_init_seed), build_model, init_weights), equals the
+    adaptation engine's model before its first optimiser step, bitwise."""
+    from accelerate.utils import set_seed
+    from matcha.train_engine import build_engine, k0_parts
+
+    from ro_tts_train.init_from import resolve_init
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    over = [*_adapt_overrides(arm, corpus, _dir(engine_runs[arm].base)), "compile=false", "engine.mixed_precision=no"]
+    cfg, adapter, identity, resolved = k0_parts([*over, f"run_root={tmp_path / 'k0'}", "run_label=run"])
+    assert adapter.spk.store.ids == {r["id"] for r in corpus.rows["adapt_bas_10"]}
+    state = torch.load(resolve_init(cfg.init_from)[0], map_location="cpu", weights_only=True)
+    adapter.check_init(state)
+    with torch.random.fork_rng(devices=[]):
+        set_seed(cfg.effective_init_seed)
+        model = adapter.build_model()
+        adapter.init_weights(model, state)
+    k0 = model.state_dict()
+    engine = build_engine(compose(*over, f"run_root={tmp_path / 'adapt'}", "run_label=run"))
+    start = engine.unwrapped.state_dict()
+    assert list(k0) == list(start) and all(torch.equal(k0[k], start[k]) for k in k0)
+    assert identity["config_sha256"] == engine.identity["config_sha256"] and resolved["arm"] == arm
+    k_ids = sorted(r["id"] for r in corpus.rows["adapt_bas_10"])
+    assert torch.equal(k0["spk_ref_table"][len(BASE)], _manual_mean(_cache_vectors(corpus, "adapt_bas_950", k_ids)))
+    if SPK[arm][0] == "fused":
+        assert not k0["spk_res"][len(BASE)].any()
+    assert adapter.export_state()["spk_ref"]["rows"][ADAPT] == {"n": len(k_ids), "ids_sha256": ids_sha256(k_ids)}
 
 
 def test_k_isolation_d_pools_are_the_train_manifests(corpus):

@@ -236,8 +236,11 @@ class MatchaAdapter(TrainAdapter):
         return state if self.spk is None else state | {"spk_ref": self.spk.meta}
 
     def load_state_dict(self, state: dict) -> None:
-        if state != self.state_dict():
-            raise RuntimeError("speaker map changed since the checkpoint")
+        mine = self.state_dict()
+        if state != mine:
+            same_map = state | {"spk_ref": None} == mine | {"spk_ref": None}  # so SPK's spk_ref is what differs
+            what = "spk_ref (the speaker-embedding cache or its rows)" if same_map else "speaker map"
+            raise RuntimeError(f"{what} changed since the checkpoint")
 
     def export_state(self) -> dict:
         """Top-level keys of every export (M0-M1 brief, "Export metadata" and "Mel contract"): the speaker map
@@ -285,6 +288,8 @@ class MatchaAdapter(TrainAdapter):
         return batch | {"spk_ref": vectors, "spk_ref_ids": refs}
 
     def training_step(self, model: torch.nn.Module, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
+        if self.spk is None and self.cfg.model.spk_enc is not None:
+            raise RuntimeError("an SPK arm trains with its speaker-encoder set-up (table, x_ref): MatchaAdapter(spk=)")
         if self.spk is None:
             losses = model.get_losses(batch)
             return sum(losses.values()), losses  # exactly BaseLightningClass.training_step's total

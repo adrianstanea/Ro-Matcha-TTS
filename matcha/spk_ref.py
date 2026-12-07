@@ -4,23 +4,28 @@ sampling, and the speaker-table rows.
 numpy + torch only (no SpeechBrain, no ``ro_tts_eval``): the encoder E runs offline in the eval image and this module
 reads what it wrote.
 
-**The cache** (brief §3.3): one ``EmbeddingSet`` per split, as ``ro_tts_eval.speaker.EmbeddingSet.save`` writes it
-(``<split>.emb.npz`` with ``ids``, ``audio_sha256`` (of the source file's bytes), ``speakers`` and the raw (N, 192)
-fp32 ``emb``; ``<split>.emb.npz.judge.json``, EVAL's record), plus ``MANIFEST.json``, whose sha256 is
-``data.spk_emb.sha256``. The MANIFEST keys read here: ``splits = {<split>: {file, sha256, record, manifest_sha256}}``
-(the npz's sha256, the judge record and the source JSONL's sha256); any other top-level key is carried, not read.
-:meth:`SpkEmbStore.load` checks the MANIFEST's sha256, every split's npz sha256, that its judge.json equals the
-MANIFEST's record, that the record is the pinned encoder's (``ENCODERS``), the shapes, and that every embedding is
-finite and non-zero; npz files are read with ``allow_pickle=False``. It L2-normalises once, in fp32
-(``e / max(‖e‖₂, 1e-12)``, ``torch.nn.functional.normalize``): ê. :meth:`SpkEmbStore.check_rows` checks the rows a run
-uses against its manifest (speaker and the audio sha256).
+**The cache** (brief §3.3), in the format of the umbrella's writer ``scripts/spk/extract_spk_emb.py`` and its rules
+module ``scripts/spk/spk_cache.py`` (``format`` ``ro_tts.spk_emb/1``): one ``EmbeddingSet`` per split, as
+``ro_tts_eval.speaker.EmbeddingSet.save`` writes it (``<split>.emb.npz`` with ``ids``, ``audio_sha256`` (of the source
+file's bytes), ``speakers`` and the raw (N, 192) fp32 ``emb``; ``<split>.emb.npz.judge.json``, EVAL's record), plus
+``MANIFEST.json``, whose sha256 is ``data.spk_emb.sha256``. The MANIFEST keys read here: ``format``, ``encoder``,
+``revision`` and ``splits = {<split>: {file, sha256, judge_file, judge_sha256, judge, source_manifest_sha256}}``;
+any other key is carried, not read. :meth:`SpkEmbStore.load` checks the MANIFEST's sha256 and format, that its encoder
+and revision are ``model.spk_enc.encoder``'s pinned ones (``ENCODERS``), every split's npz and judge.json sha256, that
+the judge.json equals the MANIFEST's ``judge`` and carries the pinned encoder, the shapes, and that every embedding it
+keeps is finite and non-zero; npz files are read with ``allow_pickle=False``. It L2-normalises once, in fp32
+(``e / max(‖e‖₂, 1e-12)``, ``torch.nn.functional.normalize``): ê. An adaptation loads with ``only_ids`` (its K-set):
+of a split without a K-set id only the ids are read, and of a split with them only the K-set rows are kept
+(K-isolation, brief §6; the npz member is still decoded whole: the format has no row access).
+:meth:`SpkEmbStore.check_rows` checks the rows a run uses against its manifest (speaker and the audio sha256).
 
 **x_ref** (§3.4): for item i at position p of its speaker's pool (the sorted train ids of that speaker, n ids),
 ``k = int.from_bytes(sha256(f"ro-tts/spk/xref/{seed}/{step}/{item_id}")[:8], "big") % (n - 1)`` and x_ref =
 ``pool[k + (k >= p)]``: never the item, every other utterance of the speaker equally likely, and no random generator
 is touched.
 
-**Rows** (§3.6): ``speaker_mean`` = normalize(mean of ê over the ids, summed in sorted-id order, sequentially in fp32).
+**Rows** (§3.6): ``speaker_mean`` = normalize(mean of ê over the ids, summed in sorted-id order, sequentially in fp32);
+``ids_sha256`` = sha256 of the sorted ids joined by ``"\\n"`` (both ``spk_cache``'s rules).
 """
 
 import hashlib
@@ -31,6 +36,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+FORMAT = "ro_tts.spk_emb/1"  # scripts/spk/spk_cache.py
 EMB_DIM = 192
 XREF_SALT = "ro-tts/spk/xref"
 # model.spk_enc.encoder -> what every judge record of its cache must carry (brief §4)
@@ -53,8 +59,9 @@ def _sha256_file(path: Path) -> str:
 
 
 def ids_sha256(ids) -> str:
-    """The K-isolation record of a row's utterances (brief §3.6): sha256 of the JSON list of the sorted ids."""
-    return hashlib.sha256(json.dumps(sorted(ids)).encode()).hexdigest()
+    """The K-isolation record of a row's utterances (brief §3.6): sha256 of the sorted ids joined by ``"\\n"``
+    (UTF-8, no trailing newline), ``spk_cache.ids_sha256``'s rule."""
+    return hashlib.sha256("\n".join(sorted(ids)).encode("utf-8")).hexdigest()
 
 
 def xref_digest(ids) -> float:
@@ -90,7 +97,9 @@ class SpkEmbStore:
         self.splits = splits  # split -> (its source manifest's sha256, its ids)
 
     @classmethod
-    def load(cls, manifest: str, sha256: str, encoder: str) -> "SpkEmbStore":
+    def load(cls, manifest: str, sha256: str, encoder: str, only_ids=None) -> "SpkEmbStore":
+        """The checked cache. ``only_ids`` (an adaptation's K-set): keep only these utterances' embeddings, and open
+        no npz without one of them; every one must be in the cache. ``splits`` then holds the opened splits only."""
         if encoder not in ENCODERS:
             raise ValueError(f"unknown speaker encoder {encoder!r}; known: {sorted(ENCODERS)}")
         path = Path(manifest)
@@ -98,23 +107,44 @@ class SpkEmbStore:
         actual = hashlib.sha256(raw).hexdigest()
         if actual != sha256:
             raise ValueError(f"{path}: MANIFEST sha256 {actual} != data.spk_emb.sha256 {sha256}")
-        splits = json.loads(raw).get("splits")
+        m = json.loads(raw)
+        if m.get("format") != FORMAT:
+            raise ValueError(f"{path}: format {m.get('format')!r}, expected {FORMAT!r}")
+        want = ENCODERS[encoder]
+        revision = want.get("revision") or want["file_sha256"]
+        if (m.get("encoder"), m.get("revision")) != (encoder, revision):
+            raise ValueError(
+                f"{path}: cache encoder/revision {m.get('encoder')!r}/{m.get('revision')!r}, model.spk_enc.encoder "
+                f"{encoder!r} pins {revision!r}"
+            )
+        splits = m.get("splits")
         if not isinstance(splits, dict) or not splits:
             raise ValueError(f"{path}: no splits")
+        keep = None if only_ids is None else frozenset(only_ids)
         index: dict = {}
         units, split_ids = [], {}
         for name, entry in sorted(splits.items()):
-            ids, hashes, speakers, unit = _load_split(path.parent, name, entry, encoder)
-            split_ids[name] = (entry["manifest_sha256"], frozenset(ids))
+            loaded = _load_split(path.parent, name, entry, encoder, keep)
+            if loaded is None:
+                continue
+            ids, hashes, speakers, unit = loaded
+            split_ids[name] = (entry["source_manifest_sha256"], frozenset(ids))
             base = sum(u.shape[0] for u in units)
             units.append(unit)
             for k, (uid, h, s) in enumerate(zip(ids, hashes, speakers, strict=True)):
                 if uid in index:
                     raise ValueError(f"{path}: utterance {uid!r} is in more than one split")
                 index[uid] = (base + k, s, h)
-        want = ENCODERS[encoder]
-        revision = want.get("revision") or want["file_sha256"]
-        return cls(actual, encoder, revision, index, torch.cat(units), split_ids)
+        if keep is not None and keep - index.keys():
+            missing = sorted(keep - index.keys())
+            raise KeyError(f"{len(missing)} utterance(s) not in the speaker-embedding cache, e.g. {missing[:3]}")
+        unit = torch.cat(units) if units else torch.zeros(0, EMB_DIM)
+        return cls(actual, encoder, revision, index, unit, split_ids)
+
+    @property
+    def ids(self) -> frozenset:
+        """The utterances whose embeddings this store holds."""
+        return frozenset(self._index)
 
     def vectors(self, ids) -> torch.Tensor:
         """ê of the given utterances, stacked in the given order: (len(ids), 192) fp32."""
@@ -139,13 +169,17 @@ class SpkEmbStore:
                 raise ValueError(f"{uid}: cache audio sha256 {audio} != manifest sha256 {r['sha256']}")
 
 
-def _load_split(root: Path, name: str, entry: dict, encoder: str):
-    """One split's EmbeddingSet, checked against its MANIFEST entry; returns (ids, hashes, speakers, ê)."""
+def _load_split(root: Path, name: str, entry: dict, encoder: str, keep: frozenset | None = None):
+    """One split's EmbeddingSet, checked against its MANIFEST entry; returns (ids, hashes, speakers, ê). With ``keep``,
+    only those ids' rows, or None when the split holds none of them (its ids are read, its embeddings are not)."""
     npz = root / entry["file"]
     if _sha256_file(npz) != entry["sha256"]:
         raise ValueError(f"{npz}: npz sha256 differs from MANIFEST.json's for split {name!r}")
-    record = json.loads(Path(f"{npz}.judge.json").read_text(encoding="utf-8"))
-    if record != entry["record"]:
+    judge = root / entry["judge_file"]
+    if judge != Path(f"{npz}.judge.json") or _sha256_file(judge) != entry["judge_sha256"]:
+        raise ValueError(f"{judge}: not {npz.name}'s judge record, or its sha256 differs from MANIFEST.json's")
+    record = json.loads(judge.read_text(encoding="utf-8"))
+    if record != entry["judge"]:
         raise ValueError(f"{npz}: its judge record differs from MANIFEST.json's for split {name!r}")
     for key, value in ENCODERS[encoder].items():
         if record.get(key) != value:
@@ -154,12 +188,19 @@ def _load_split(root: Path, name: str, entry: dict, encoder: str):
         if set(z.files) != set(NPZ_KEYS):
             raise ValueError(f"{npz}: keys {sorted(z.files)}, expected {sorted(NPZ_KEYS)}")
         ids, hashes, speakers = (tuple(z[k].tolist()) for k in NPZ_KEYS[:3])
-        emb = z["emb"]
-    n = len(ids)
+        n = len(ids)
+        if len(set(ids)) != n or len(hashes) != n or len(speakers) != n:
+            raise ValueError(f"{npz}: ids, hashes and speakers must align, with unique ids")
+        rows = range(n) if keep is None else [k for k, uid in enumerate(ids) if uid in keep]
+        if not rows:
+            return None
+        emb = z["emb"]  # the npz member is decoded whole (the format has no row access); only ``rows`` are kept
     if emb.dtype != np.float32 or emb.shape != (n, EMB_DIM):
         raise ValueError(f"{npz}: emb {emb.dtype} {emb.shape}, expected float32 ({n}, {EMB_DIM})")
-    if len(set(ids)) != n or len(hashes) != n or len(speakers) != n:
-        raise ValueError(f"{npz}: ids, hashes and speakers must align, with unique ids")
+    if keep is not None:
+        ids, hashes, speakers = (tuple(v[k] for k in rows) for v in (ids, hashes, speakers))
+        emb = emb[list(rows)]
+        n = len(ids)
     if not np.isfinite(emb).all():
         raise ValueError(f"{npz}: non-finite embedding")
     if (np.linalg.norm(emb, axis=1) == 0).any():
