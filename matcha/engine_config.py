@@ -444,7 +444,32 @@ class MatchaRunConfig(_Strict):
         if (self.adaptation is None) != (e.init_from is None):
             raise ValueError("adaptation runs (adapt=...) need engine.init_from, and it needs an adapt config")
         self._check_stress_labels()
+        self._refuse_init_seed_with_a_derived_seed()
         return self
+
+    def _refuse_init_seed_with_a_derived_seed(self) -> None:
+        """THESIS research/35 §7.4: the arms whose new modules draw their init from a seed derived from the run seed
+        (S5's ``dp_stress``, D1's ``duration_predictor``, M1's ``sfm``, SPK's ``spk_enc``: ``matcha.adapter``'s
+        ``*_seed(cfg.seed)``) ignore ``engine.init_seed``, which seeds every other weight. Such a run would mix two
+        seeds, so it is refused when ``engine.init_seed`` is set and differs from the run seed. A config-time guard
+        only: the derivations, and every run that leaves ``engine.init_seed`` unset (or equal to the seed), are
+        unchanged."""
+        m, init_seed = self.model, self.engine.init_seed
+        if init_seed is None or init_seed == self.seed:
+            return
+        derived = {
+            "model.dp_stress (S5, dp_stress_seed)": m.dp_stress is not None,
+            "model.duration_predictor (D1, d1_init_seed)": m.duration_predictor is not None,
+            "model.sfm (M1, m1_init_seed)": m.sfm is not None,
+            "model.spk_enc (SPK, spk_init_seed)": m.spk_enc is not None,
+        }
+        blocks = [k for k, v in derived.items() if v]
+        if blocks:
+            raise ValueError(
+                f"arm {self.arm}: engine.init_seed={init_seed} differs from the run seed {self.seed}, but the arm's "
+                f"derived init seed of {', '.join(blocks)} ignores engine.init_seed and follows the run seed "
+                "(research/35 §7.4): leave engine.init_seed unset or set it to the seed"
+            )
 
     def _refuse_cells_without_a_brief(self) -> None:
         """Arm blocks that no signed brief has a cell for (the integrator's ruling for the merged fork; SPK brief
