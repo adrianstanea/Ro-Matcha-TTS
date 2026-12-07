@@ -1376,7 +1376,9 @@ def test_base_training_is_refused_without_the_engine_hook(corpus, tmp_path, monk
     from ro_tts_train import TrainAdapter
 
     monkeypatch.delattr(TrainAdapter, "begin_step", raising=False)
-    cfg = compose(*_engine_overrides("round3_spk_enc", corpus), f"run_root={tmp_path}", "run_label=run")
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    cpu = ["compile=false", "engine.mixed_precision=no"]  # so only the hook refusal can stop the build
+    cfg = compose(*_engine_overrides("round3_spk_enc", corpus), *cpu, f"run_root={tmp_path}", "run_label=run")
     with pytest.raises(RuntimeError, match="begin_step"):
         build_engine(cfg)
     assert not _dir(tmp_path).exists()
