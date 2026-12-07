@@ -1,0 +1,28 @@
+# @package _global_
+# Round 3 SPK arm B (research/35 §7, docs/collab/contract/SPK-brief.md, signed by THESIS): R1-spk (experiment=round1_spk,
+# unchanged) with the speaker vector from a frozen speaker encoder E (SpeechBrain ECAPA-TDNN
+# speechbrain/spkrec-ecapa-voxceleb@0f99f2d0, 192-d, run offline): spks = P(ê), P = Linear(192 -> 64) with PyTorch's
+# default init from the derived seed matcha.adapter.spk_init_seed(seed); ê the L2-normalised embedding of another train
+# utterance of the item's speaker (x_ref, drawn per (seed, step, item) in matcha.spk_ref), or, for validation, adaptation
+# and synthesis, the speaker's table row (the renormalised mean of its train embeddings; ē_K when adapting). spk_emb
+# stays built and unused, so every pre-existing weight is R1-spk's at the same seed (gate D0b). The cache is the one
+# data.spk_emb names (its MANIFEST.json and that file's sha256), which every run must give:
+#   python -m matcha.train_engine experiment=round3_spk_enc seed=<s> \
+#       data.spk_emb.cache=/store/cache/spk_emb/<dir>/MANIFEST.json data.spk_emb.sha256=<hex>
+defaults:
+  - round1_spk
+  - _self_
+
+arm: round3_spk_enc
+round: round3
+tags: ["swara1", "round3", "spk", "spk_enc"]
+run_name: round3-spk-enc
+model:
+  spk_enc:
+    mode: enc
+    encoder: sb_ecapa
+    emb_dim: 192
+data:
+  spk_emb:
+    cache: ??? # /store/cache/spk_emb/<encoder>-<rev8>__<resampler_id>__sb-1.1.2/MANIFEST.json
+    sha256: ??? # sha256 of that MANIFEST.json

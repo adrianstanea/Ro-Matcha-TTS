@@ -77,6 +77,7 @@ class BaseLightningClass(LightningModule, ABC):
             stress=batch.get("stress"),
             word_feats=batch.get("word_feats"),
             word_idx=batch.get("word_idx"),
+            spk_ref=batch.get("spk_ref"),  # SPK base training only (matcha.adapter); None for every other arm
         )
 
     def get_losses(self, batch):

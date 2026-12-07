@@ -49,6 +49,7 @@ class TextMelDataModule(LightningDataModule):
         word_features=None,
         stress_labels=None,
         stress_labels_source=None,
+        with_ids=False,
     ):
         """``speaker_map`` (R1-spk, manifests only): speaker -> id (``ro_tts_data.speakers.SpeakerMap.index``),
         passed by the engine path at instantiation, not set in the Hydra data config.
@@ -61,7 +62,11 @@ class TextMelDataModule(LightningDataModule):
         (``matcha.engine_config.StressLabelsData``, ``{sidecar, sha256}``). The sidecar is read once in ``setup``
         (its sha256 checked) and both datasets take their factorised stress ids from its word labels; every manifest
         utterance must be in it. ``stress_labels_source`` (``espeak_legacy``, tests and gates only) keeps espeak-ng's
-        stress; it is validated by ``MatchaRunConfig`` and changes nothing here."""
+        stress; it is validated by ``MatchaRunConfig`` and changes nothing here.
+
+        ``with_ids`` (SPK base training only, manifests only; passed by the engine path like ``speaker_map``): each item
+        carries its manifest ``id`` and the collate adds ``ids``, from which the adapter draws x_ref. False (every other
+        arm and run) changes nothing."""
         super().__init__()
 
         # this line allows to access init params with 'self.hparams' attribute
@@ -106,6 +111,7 @@ class TextMelDataModule(LightningDataModule):
             speaker_ids=self.hparams.speaker_map,
             word_store=stores[0],
             stress_labels=labels,
+            with_ids=self.hparams.with_ids,
         )
         self.validset = TextMelDataset(  # pylint: disable=attribute-defined-outside-init
             self.hparams.valid_filelist_path,
@@ -126,6 +132,7 @@ class TextMelDataModule(LightningDataModule):
             speaker_ids=self.hparams.speaker_map,
             word_store=stores[1],
             stress_labels=labels,
+            with_ids=self.hparams.with_ids,
         )
 
     def train_dataloader(self):
@@ -203,6 +210,7 @@ class TextMelDataset(torch.utils.data.Dataset):
         speaker_ids=None,
         word_store=None,
         stress_labels=None,
+        with_ids=False,
     ):
         # S2 (research/26 A4 and A15): `stress_labels` (ro_tts_frontend.s2_labels.StressLabelStore) gives each
         # manifest row's factorised stress ids (0-3, 3 unknown) from its A4′ word labels (tokens unchanged); every row
@@ -236,6 +244,10 @@ class TextMelDataset(torch.utils.data.Dataset):
                 raise ValueError("A4′ stress labels need a .jsonl manifest and stress_mode factorised")
             stress_labels.check_manifest(self.filepaths_and_text)  # a missing utterance raises here
         self.stress_labels = stress_labels
+        # SPK: `with_ids` adds each manifest row's `id` to its item (the collate then adds `ids`); manifests only.
+        if with_ids and not self.manifest:
+            raise ValueError("utterance ids need a .jsonl manifest")
+        self.with_ids = with_ids
         self.n_spks = n_spks
         self.speaker_ids = speaker_ids
         self.cleaners = cleaners
@@ -279,6 +291,8 @@ class TextMelDataset(torch.utils.data.Dataset):
                 "durations": self.get_durations(row["audio"], text) if self.load_durations else None,
                 "stress": torch.LongTensor(enc.stress),
             }
+            if self.with_ids:
+                point["id"] = row["id"]
             if self.word_store is not None:
                 feats, idx = self.word_store.get(row["id"])
                 check_item(row["id"], feats, idx, self.word_store.dim, n_tokens=len(enc.tokens))
@@ -392,17 +406,26 @@ class TextMelBatchCollate:
         x_lengths = torch.tensor(x_lengths, dtype=torch.long)
         spks = torch.tensor(spks, dtype=torch.long) if self.n_spks > 1 else None
 
-        return {
-            "x": x,
-            "x_lengths": x_lengths,
-            "y": y,
-            "y_lengths": y_lengths,
-            "spks": spks,
-            "filepaths": filepaths,
-            "x_texts": x_texts,
-            "durations": durations if not torch.eq(durations, 0).all() else None,
-            "stress": stress,
-        } | self._word_features(batch, x_max_length)
+        return (
+            {
+                "x": x,
+                "x_lengths": x_lengths,
+                "y": y,
+                "y_lengths": y_lengths,
+                "spks": spks,
+                "filepaths": filepaths,
+                "x_texts": x_texts,
+                "durations": durations if not torch.eq(durations, 0).all() else None,
+                "stress": stress,
+            }
+            | self._word_features(batch, x_max_length)
+            | self._ids(batch)
+        )
+
+    @staticmethod
+    def _ids(batch) -> dict:
+        """SPK: ``ids``, the items' manifest ids in batch order, when the dataset carries them; else no key."""
+        return {"ids": [it["id"] for it in batch]} if "id" in batch[0] else {}
 
     @staticmethod
     def _word_features(batch, x_max_length) -> dict:

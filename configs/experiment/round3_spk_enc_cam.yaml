@@ -1,0 +1,16 @@
+# @package _global_
+# Round 3 SPK fallback (research/35 §7's rule only; SPK brief §1, §10.4): arm B with E = 3D-Speaker CAM++ 200k zh
+# (ModelScope iic/speech_campplus_sv_zh-cn_16k-common, campplus_cn_common.bin sha256 3388cf5f...5ada8, 192-d), so
+# Linear(192 -> 64) keeps its shape. Its cache's records must carry that file sha256.
+#   python -m matcha.train_engine experiment=round3_spk_enc_cam seed=1 \
+#       data.spk_emb.cache=/store/cache/spk_emb/<dir>/MANIFEST.json data.spk_emb.sha256=<hex>
+defaults:
+  - round3_spk_enc
+  - _self_
+
+arm: round3_spk_enc_cam
+tags: ["swara1", "round3", "spk", "spk_enc_cam"]
+run_name: round3-spk-enc-cam
+model:
+  spk_enc:
+    encoder: campplus_zh

@@ -21,6 +21,7 @@ Name = Annotated[str, Field(min_length=1)]
 Manifest = Annotated[str, Field(pattern=r"\.jsonl$", description="frozen JSONL manifest (packages/ro_tts_data)")]
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Shard = Annotated[str, Field(pattern=r"\.safetensors$", description="word-feature shard (matcha.data.word_features)")]
+SpkCache = Annotated[str, Field(pattern=r"(^|/)MANIFEST\.json$", description="the speaker-embedding cache's manifest")]
 
 # torch.compile targets: the network forwards, as in the verified Lightning option (MAS stays eager).
 COMPILE_TARGETS = ("encoder", "decoder.estimator")
@@ -29,8 +30,25 @@ COMPILE_TARGETS = ("encoder", "decoder.estimator")
 # round2_s5 = R1-spk + stress ids into the duration predictor only (research/35 §2); round3_d1 = R1-spk + the OT-CFM
 # duration predictor, round3_d1_s5 = round2_s5 + the same (research/35 §4); round3_m1 = R1-spk + shallow flow
 # matching, round3_m1_abl = its ablated control (research/35 §5, docs/collab/contract/M1-brief.md).
+# SPK (research/35 §7, docs/collab/contract/SPK-brief.md §4): arm -> (model.spk_enc.mode, model.spk_enc.encoder). B is
+# the frozen-encoder arm, C adds a zero-initialised per-speaker residual, and the CAM++ arm is B's fallback encoder.
+SPK_ARMS = {
+    "round3_spk_enc": ("enc", "sb_ecapa"),
+    "round3_spk_fused": ("fused", "sb_ecapa"),
+    "round3_spk_enc_cam": ("enc", "campplus_zh"),
+}
 SPEAKER_ARMS = frozenset(
-    {"round1_spk", "h31_b1", "round2_s2", "round2_s5", "round3_d1", "round3_d1_s5", "round3_m1", "round3_m1_abl"}
+    {
+        "round1_spk",
+        "h31_b1",
+        "round2_s2",
+        "round2_s5",
+        "round3_d1",
+        "round3_d1_s5",
+        "round3_m1",
+        "round3_m1_abl",
+        *SPK_ARMS,
+    }
 )
 # S5: the arms with model.dp_stress (and only they)
 DP_STRESS_ARMS = frozenset({"round2_s5", "round3_d1_s5"})
@@ -97,6 +115,15 @@ class StressLabelsData(_Strict):
     sha256: Sha256
 
 
+class SpkEmbData(_Strict):
+    """``data.spk_emb`` (SPK arms, brief §3.3-§4): the frozen speaker-embedding cache. ``sha256`` is the sha256 of its
+    ``MANIFEST.json`` (``matcha.spk_ref.SpkEmbStore`` checks it, and everything the manifest lists, at load); it enters
+    the run identity as ``spk_emb_sha256`` (its content, not where it lies)."""
+
+    cache: SpkCache
+    sha256: Sha256
+
+
 # The escape hatch for tests and gates only: factorised stress ids from espeak-ng's own marks (ids 0-2), as before A4.
 ESPEAK_LEGACY = "espeak_legacy"
 
@@ -132,14 +159,15 @@ class DataConfig(_Strict):
         description="TESTS AND GATES ONLY: factorised stress from espeak-ng's marks (no sidecar); refused on any "
         "MLflow-tracked run (engine.experiment set), so never in a registered run; set with a '+' override",
     )
+    spk_emb: SpkEmbData | None = Field(None, description="SPK arms only: the frozen speaker-embedding cache")
 
     @model_serializer(mode="wrap")
     def _omit_absent_word_features(self, handler):
         """No ``word_features`` key when there are none (H3.1), and no ``stress_labels``/``stress_labels_source``
-        keys while unset (A4), so every other arm's resolved config, run identity and export config stay what they
-        were before."""
+        keys while unset (A4), and no ``spk_emb`` key while unset (SPK), so every other arm's resolved config, run
+        identity and export config stay what they were before."""
         data = handler(self)
-        for key in ("word_features", "stress_labels", "stress_labels_source"):
+        for key in ("word_features", "stress_labels", "stress_labels_source", "spk_emb"):
             if getattr(self, key) is None:
                 data.pop(key, None)
         return data
@@ -276,6 +304,17 @@ class SFMModel(_Strict):
     head_p_dropout: Annotated[float, Field(ge=0, lt=1)]
 
 
+class SpkEncModel(_Strict):
+    """``model.spk_enc`` (SPK arms, brief §3.2 and §4): ``spks = P(ê)`` (``enc``) or ``P(ê) + R[id]`` (``fused``) in
+    place of ``spk_emb(id)``; ``P = nn.Linear(emb_dim, spk_emb_dim)`` with PyTorch's default init, drawn from a seed
+    derived from the run seed (``matcha.adapter.spk_init_seed``; there is no seed key) without touching the global RNG;
+    ``R`` a zero (n_spks, spk_emb_dim) table. ``spk_emb`` stays built and unused."""
+
+    mode: Literal["enc", "fused"]
+    encoder: Literal["sb_ecapa", "campplus_zh"]
+    emb_dim: Literal[192]
+
+
 class ModelConfig(_Strict):
     """``matcha.models.matcha_tts.MatchaTTS`` arguments. No ``scheduler`` key: the engine path has none."""
 
@@ -299,13 +338,14 @@ class ModelConfig(_Strict):
     dp_stress: DPStressModel | None = Field(None, description="S5: stress ids into the duration predictor only")
     duration_predictor: DurationFMModel | None = Field(None, description="D1: the OT-CFM duration predictor")
     sfm: SFMModel | None = Field(None, description="M1: shallow flow matching (sfm) or its ablated control (abl)")
+    spk_enc: SpkEncModel | None = Field(None, description="SPK arms: the frozen-encoder speaker vector")
 
     @model_serializer(mode="wrap")
     def _omit_dim_0_word_features(self, handler):
         """No ``word_features`` key at ``dim: 0``: the model is built without it (no parameters), and every other
         arm's resolved config, run identity and export config stay what they were before H3.1. Likewise no
-        ``dp_stress`` key while unset (S5), no ``duration_predictor`` key while unset (D1), and no ``sfm`` key while
-        unset (M1)."""
+        ``dp_stress`` key while unset (S5), no ``duration_predictor`` key while unset (D1), no ``sfm`` key while unset
+        (M1), and no ``spk_enc`` key while unset (SPK)."""
         data = handler(self)
         if self.word_features.dim == 0:
             data.pop("word_features", None)
@@ -315,6 +355,8 @@ class ModelConfig(_Strict):
             data.pop("duration_predictor", None)
         if self.sfm is None:
             data.pop("sfm", None)
+        if self.spk_enc is None:
+            data.pop("spk_enc", None)
         return data
 
     @property
@@ -362,6 +404,7 @@ class MatchaRunConfig(_Strict):
         for what, values in same.items():
             if len(set(map(repr, values))) != 1:
                 raise ValueError(f"{what} disagree: {values}")
+        self._check_spk()
         if (m.n_spks > 1) != (self.arm in SPEAKER_ARMS):
             need = "> 1" if self.arm in SPEAKER_ARMS else "= 1"
             raise ValueError(f"arm {self.arm} needs n_spks {need}, got {m.n_spks}")
@@ -422,6 +465,33 @@ class MatchaRunConfig(_Strict):
         if any(refused.values()):
             raise ValueError(f"model.sfm (M1) refuses {', '.join(k for k, v in refused.items() if v)}")
 
+    def _check_spk(self) -> None:
+        """SPK (brief §3.5, §4): ``model.spk_enc`` exactly on the SPK arms, with the arm's mode and encoder, and
+        ``data.spk_emb`` exactly with it; refused with one speaker, S2's or S5's stress ids, H3.1's word features or a
+        decoder crop (there are no SPK x S2/S5/H3.1 cells)."""
+        m, d = self.model, self.data
+        want = SPK_ARMS.get(self.arm)
+        if (m.spk_enc is None) != (want is None):
+            need = "needs" if want is not None else "takes no"
+            raise ValueError(f"arm {self.arm} {need} model.spk_enc (the SPK arms {sorted(SPK_ARMS)} only)")
+        if (d.spk_emb is None) != (m.spk_enc is None):
+            raise ValueError("data.spk_emb (the speaker-embedding cache) is set exactly when model.spk_enc is")
+        if m.spk_enc is None:
+            return
+        got = (m.spk_enc.mode, m.spk_enc.encoder)
+        if got != want:
+            raise ValueError(f"arm {self.arm} is model.spk_enc mode/encoder {want}, got {got}")
+        refused = {
+            "n_spks 1 (the SPK arms condition on 16 speakers)": m.n_spks == 1,
+            "model.n_stress > 0 (S2)": m.n_stress > 0,
+            "model.dp_stress (S5)": m.dp_stress is not None,
+            "model.word_features (H3.1)": m.word_features.dim > 0,
+            "model.out_size (a decoder crop)": m.out_size is not None,
+        }
+        bad = [k for k, v in refused.items() if v]
+        if bad:
+            raise ValueError(f"model.spk_enc (arm {self.arm}) is refused with {', '.join(bad)}")
+
     def _check_stress_labels(self) -> None:
         """A4 and A15: a model that takes stress ids (S2's embedding, S5's duration predictor:
         ``model.needs_stress_ids``, which ``_consistent`` ties to stress_mode factorised) needs the A4′ labeller
@@ -459,9 +529,11 @@ class MatchaRunConfig(_Strict):
         ``speaker_state`` (speaker arms): the speaker map and its sha256, so another map is another run. The
         initial weights are in the identity as the engine's ``init_from_sha256`` (the weights, not the path
         spelling); ``export_steps`` don't shape the trajectory (an engine ops field). The A4′ sidecar of an S2 run
-        enters as ``stress_labels_sha256`` (its content, not where it lies)."""
+        enters as ``stress_labels_sha256`` (its content, not where it lies), and an SPK run's speaker-embedding cache as
+        ``spk_emb_sha256`` (its MANIFEST's sha256)."""
         data = self.data.model_dump(mode="json", by_alias=True)
         labels = data.pop("stress_labels", None)
+        spk_emb = data.pop("spk_emb", None)
         return (
             (speaker_state or {})
             | {
@@ -471,4 +543,5 @@ class MatchaRunConfig(_Strict):
                 "compile": self.compile,
             }
             | ({} if labels is None else {"stress_labels_sha256": labels["sha256"]})
+            | ({} if spk_emb is None else {"spk_emb_sha256": spk_emb["sha256"]})
         )
