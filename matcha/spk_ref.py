@@ -288,7 +288,9 @@ def prepare(store: SpkEmbStore, rows, speakers, *, train_sha256: str | None = No
                 f"the init_from base's spk_ref {key} {base_meta.get(key)!r} != this run's {meta[key]!r} "
                 "(data.spk_emb.sha256 / model.spk_enc.encoder must be the base's)"
             )
-    (speaker,) = by_spk  # train_engine.speaker_map refuses an adaptation set of more than one speaker
+    if len(by_spk) != 1:  # train_engine.speaker_map refuses these too, but prepare is also reached by other callers
+        raise ValueError(f"an adaptation set must hold exactly one speaker, these rows hold {sorted(by_spk)}")
+    (speaker,) = by_spk
     if speaker != speakers.adapt_speaker:
         raise ValueError(f"the adaptation rows are speaker {speaker!r}, the map's adaptation speaker is another")
     ids = sorted(by_spk[speaker])

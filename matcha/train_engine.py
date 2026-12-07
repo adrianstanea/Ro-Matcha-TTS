@@ -128,7 +128,9 @@ def refuse_multi_process(cfg: MatchaRunConfig) -> None:
 
 def refuse_without_begin_step(cfg: MatchaRunConfig) -> None:
     """SPK base training keys its x_ref draws on the engine's step, which only ``TrainAdapter.begin_step`` (umbrella
-    ``ro_tts_train``, SPK brief §3.2) delivers: refuse before any data is read if the installed engine lacks it."""
+    ``ro_tts_train``, SPK brief §3.2) delivers: refuse before any data is read if the installed engine lacks it. Only
+    the class attribute is checked; an engine that defines the hook but never calls it is caught at the first step,
+    where ``MatchaAdapter.add_spk_ref`` refuses a missing step."""
     from ro_tts_train import TrainAdapter  # pylint: disable=import-outside-toplevel
 
     if cfg.model.spk_enc is not None and cfg.engine.init_from is None and "begin_step" not in vars(TrainAdapter):

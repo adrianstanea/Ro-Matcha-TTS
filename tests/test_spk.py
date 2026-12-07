@@ -686,6 +686,35 @@ def test_x_adapter_draws_at_the_engines_step(corpus):
     assert len(seen) > 1
 
 
+def test_x_adapter_draws_follow_the_engines_data_seed(corpus):
+    """x_ref is training-time randomness, which the engine's split seeds put under ``engine.data_seed`` with the data
+    order (M0-M1 engine brief (f)): set, the draw is the formula's at that seed; unset (every registered run), at the
+    run seed. Added after the d1-m1-spk merge's code review. Mutation: the draw keyed on ``cfg.seed``."""
+    data_seed = SEED + 8
+    _, split, _, _, _ = build("round3_spk_enc", corpus, *TINY, f"+engine.data_seed={data_seed}")
+    _, plain, _, _, _ = build("round3_spk_enc", corpus, *TINY)
+    assert split.cfg.seed == plain.cfg.seed == SEED and split.cfg.engine.data_seed == data_seed
+    batch = fixed_batch(corpus)
+    pools = _pools(corpus.rows["train"], {s: i for i, s in enumerate(BASE)})
+
+    def want(seed: int, step: int) -> list[str]:
+        out = []
+        for uid, s in zip(batch["ids"], batch["spks"].tolist(), strict=True):
+            pool = pools[s]
+            p, k = pool.index(uid), _formula_k(seed, step, uid, len(pool))
+            out.append(pool[k + (k >= p)])
+        return out
+
+    differ = 0
+    for step in (0, 1, 2, 7, 1000):
+        split.begin_step(step)
+        plain.begin_step(step)
+        assert split.add_spk_ref(batch)["spk_ref_ids"] == want(data_seed, step), step
+        assert plain.add_spk_ref(batch)["spk_ref_ids"] == want(SEED, step), step
+        differ += want(data_seed, step) != want(SEED, step)
+    assert differ > 0  # the two seeds give other refs somewhere, so the fixture separates them
+
+
 def test_x_iv_use_counts_over_one_epoch_informational(capsys):
     pools = {s: tuple(f"spk{s}-{k:03d}" for k in range(60)) for s in range(4)}
     sampler = XRefSampler(pools)
@@ -835,6 +864,22 @@ def test_store_loads_normalises_and_checks_rows(corpus):
         store.check_rows([corpus.rows["train"][0] | {"sha256": None}])
     with pytest.raises(KeyError, match="nope"):
         store.vectors(["nope"])
+
+
+@pytest.mark.parametrize("which", ["none", "two"])
+def test_prepare_refuses_an_adaptation_set_without_exactly_one_speaker(corpus, which):
+    """``prepare`` names the problem for an empty or a two-speaker adaptation set (it was a bare unpacking error).
+    Added after the d1-m1-spk merge's code review."""
+    from matcha.spk_ref import prepare
+
+    from ro_tts_data.speakers import SpeakerMap
+
+    store = SpkEmbStore.load(str(corpus.manifest), corpus.sha256, "sb_ecapa")
+    meta = {"encoder": store.encoder, "revision": store.revision, "cache_manifest_sha256": store.manifest_sha256}
+    speakers = SpeakerMap.build(BASE, n_spks=len(BASE), adapt_speaker=ADAPT)
+    rows = [] if which == "none" else [corpus.rows["adapt_bas_10"][0], corpus.rows["train"][0]]
+    with pytest.raises(ValueError, match="exactly one speaker"):
+        prepare(store, rows, speakers, base_meta=meta | {"rows": {}})
 
 
 def test_store_with_only_ids_keeps_only_those(corpus):

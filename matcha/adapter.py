@@ -305,14 +305,17 @@ class MatchaAdapter(TrainAdapter):
 
     def add_spk_ref(self, batch: dict) -> dict:
         """SPK base training: the batch plus ``spk_ref``, the (B, 192) fp32 ê of each item's x_ref, on the batch's
-        device, and the x_ref ids. No random generator is touched."""
+        device, and the x_ref ids. No random generator is touched. The draw is keyed on the engine's data seed
+        (``engine.data_seed``, which is the run seed unless set): x_ref is training-time randomness, which the engine
+        contract puts under ``data_seed`` with the data order (M0-M1 engine brief, split seeds). Registered runs leave
+        ``data_seed`` unset, so their key is the run seed, as SPK brief §3.4 writes it."""
         if self._step is None:
             raise RuntimeError(
                 "SPK base training draws x_ref per (seed, step, item): the engine must call begin_step(step) before "
                 "training_step (ro_tts_train.TrainAdapter.begin_step)"
             )
         spks = batch["spks"]
-        refs = self.spk.sampler.draw(self.cfg.seed, self._step, batch["ids"], spks.tolist())
+        refs = self.spk.sampler.draw(self.cfg.engine.effective_data_seed, self._step, batch["ids"], spks.tolist())
         vectors = self.spk.store.vectors(refs).to(spks.device, non_blocking=True)
         return batch | {"spk_ref": vectors, "spk_ref_ids": refs}
 
