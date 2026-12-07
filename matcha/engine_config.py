@@ -11,6 +11,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationInfo, model_serializer, model_validator
 
+from matcha.arm_cells import NO_SPK_D1_CELL, NO_SPK_M1_CELL
 from ro_tts_data.mel_contract import CONTRACT_V1
 from ro_tts_frontend.s2_labels import A4_RULE
 from ro_tts_train import EngineConfig
@@ -404,6 +405,7 @@ class MatchaRunConfig(_Strict):
         for what, values in same.items():
             if len(set(map(repr, values))) != 1:
                 raise ValueError(f"{what} disagree: {values}")
+        self._refuse_cells_without_a_brief()
         self._check_spk()
         if (m.n_spks > 1) != (self.arm in SPEAKER_ARMS):
             need = "> 1" if self.arm in SPEAKER_ARMS else "= 1"
@@ -443,6 +445,18 @@ class MatchaRunConfig(_Strict):
             raise ValueError("adaptation runs (adapt=...) need engine.init_from, and it needs an adapt config")
         self._check_stress_labels()
         return self
+
+    def _refuse_cells_without_a_brief(self) -> None:
+        """Arm blocks that no signed brief has a cell for (the integrator's ruling for the merged fork; SPK brief
+        §3.5): ``model.spk_enc`` with D1's ``model.duration_predictor`` or with M1's ``model.sfm`` (either mode).
+        Checked before the per-arm checks, so the message names the missing cell whichever arm carries the blocks, and
+        the refusal does not rest on the arm registries staying disjoint. (D1 x M1 is refused by those registries, and
+        by ``MatchaTTS``.)"""
+        m = self.model
+        if m.spk_enc is not None and m.duration_predictor is not None:
+            raise ValueError(f"model.spk_enc (SPK) with model.duration_predictor (D1): {NO_SPK_D1_CELL}")
+        if m.spk_enc is not None and m.sfm is not None:
+            raise ValueError(f"model.spk_enc (SPK) with model.sfm (M1, mode {m.sfm.mode}): {NO_SPK_M1_CELL}")
 
     def _check_sfm(self) -> None:
         """M1 (brief §3.3 and §4): ``model.sfm`` exactly on the M1 arms, with the arm's mode; refused together with

@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 import matcha.utils.monotonic_align as monotonic_align  # pylint: disable=consider-using-from-import
 from matcha import utils
+from matcha.arm_cells import NO_SPK_D1_CELL, NO_SPK_M1_CELL
 from matcha.models.baselightningmodule import BaseLightningClass
 from matcha.models.components.duration_predictors import build_duration_fm
 from matcha.models.components.flow_matching import CFM, check_sfm_alpha
@@ -75,6 +76,11 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         super().__init__()
         if duration_predictor is not None and sfm is not None:  # the D1 x M1 merge: two arms, never one model
             raise ValueError("D1 (duration_predictor) and M1 (sfm) are separate arms: a model takes one, not both")
+        # the D1 x M1 x SPK merge: SPK has no cell with D1 or M1 (SPK brief §2 and §3.5; research/35 §7)
+        if spk_enc is not None and duration_predictor is not None:
+            raise ValueError(f"SPK (spk_enc) with D1 (duration_predictor): {NO_SPK_D1_CELL}")
+        if spk_enc is not None and sfm is not None:
+            raise ValueError(f"SPK (spk_enc) with M1 (sfm): {NO_SPK_M1_CELL}")
 
         self.save_hyperparameters(logger=False)
         # H3.1 B1: ``word_features`` is ``model.word_features`` (matcha.engine_config.WordFeaturesModel); None or
