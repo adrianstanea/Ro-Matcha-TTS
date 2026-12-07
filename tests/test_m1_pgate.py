@@ -52,6 +52,7 @@ pytestmark = pytest.mark.skipif(DEVICE == "cuda" and not torch.cuda.is_available
 M1_ARMS = {"round3_m1": "sfm", "round3_m1_abl": "abl"}
 BASE_ARM = "round1_spk"
 HEADS = ("encoder.proj_mu.", "encoder.proj_sfm.")
+MAX_SCALER_SKIPS = 16  # 65536 halved 16 times is 1: a scaler that still overflows there is a real fault
 ISLAND = ("mu_loss", "t_loss", "sigma_loss")  # wholly inside the fp32 island; sfm_loss goes through the estimator
 SFM_LOGGED = ("sfm_loss", *ISLAND, "sfm/t_hat", "sfm/t_h", "sfm/sigma2_hat", "sfm/sigma2_h", "sfm/delta")
 
@@ -170,21 +171,45 @@ def test_ii_island_is_fp32_under_autocast_and_grad_scaler(arm):
         for k in ISLAND:
             assert torch.equal(losses[k].detach(), again_l[k].detach()), k
         assert stats.keys() == again_s.keys() and all(torch.equal(stats[k], again_s[k]) for k in stats)
-    # backward outside autocast through a GradScaler, as the engine (accelerate) does, then one step
+    # backward outside autocast through a GradScaler, then one optimizer step, as the engine (accelerate) does. At the
+    # default init scale (65536) the first fp16 backwards can overflow; the scaler then skips the step and lowers the
+    # scale, which is its job (the V100 smokes skipped steps 1, 2 and 4). Changed after the V100 P-gate run
+    # (2026-12-07, GPU 6, 23c105d): the first version asserted finite grads on the first backward, and round3_m1's
+    # log sigma2 row of proj_sfm.proj.weight overflowed there. Now each skipped step is checked to be a skip
+    # (parameters bitwise unchanged, the scale lowered) and the same batch is repeated; the grads, the M1-abl rows and
+    # the finite fp32 parameters are asserted on the first step taken, which must come within MAX_SCALER_SKIPS.
     scaler = torch.amp.GradScaler(DEVICE)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
-    scaler.scale(sum(losses.values())).backward()
-    scaler.unscale_(optimizer)
     heads = {k: p for k, p in model.named_parameters() if k.startswith(HEADS)}
     assert len(heads) == 12, sorted(heads)
+    for skips in range(MAX_SCALER_SKIPS + 1):
+        if skips:
+            with torch.autocast(DEVICE, dtype=AMP_DTYPE):
+                losses, _ = model.get_losses_and_stats(b)
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale(sum(losses.values())).backward()
+        scaler.unscale_(optimizer)
+        for name, p in heads.items():
+            assert p.grad is not None and p.grad.dtype == torch.float32, name
+        if all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None):
+            break
+        before, scale = {k: p.detach().clone() for k, p in model.named_parameters()}, scaler.get_scale()
+        scaler.step(optimizer)
+        scaler.update()
+        assert all(torch.equal(p, before[k]) for k, p in model.named_parameters()), "a non-finite step was taken"
+        assert scaler.get_scale() < scale
+    else:
+        pytest.fail(f"no finite GradScaler step in {MAX_SCALER_SKIPS + 1} tries")
     for name, p in heads.items():
-        assert p.grad is not None and p.grad.dtype == torch.float32 and torch.isfinite(p.grad).all(), name
+        assert torch.isfinite(p.grad).all(), name
     rows = [model.encoder.proj_sfm.proj.weight.grad[:2], model.encoder.proj_sfm.proj.bias.grad[:2]]
     assert all(not r.any() for r in rows) == (mode == "abl")  # M1-abl: the t / sigma rows are computed, never read
+    before = {k: p.detach().clone() for k, p in heads.items()}
     scaler.step(optimizer)
     scaler.update()
     for name, p in heads.items():
         assert p.dtype == torch.float32 and torch.isfinite(p).all(), name
+    assert any(not torch.equal(p, before[k]) for k, p in heads.items()), "the finite step did not move the heads"
 
 
 # === (iii) the engine runs backward outside autocast ==============================================================
