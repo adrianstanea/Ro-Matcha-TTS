@@ -182,9 +182,9 @@ class MatchaTTS(BaseLightningClass):  # 🍵
     def _encode(self, x, x_lengths, spks, stress, word_feats, word_idx):
         """The text encoder, with ``stress`` routed: S5 gives the ids to the duration predictor only; every other arm
         passes them to the encoder as before. Returns (mu_x, logw, x_mask, aux): ``aux`` is None for every arm but D1
-        and M1. D1 gets ``logw`` None and ``aux`` the D1 head's condition (the encoder's detached duration-predictor
-        input, with S5's stress embedding under D1+S5), and proj_w is not called. M1 gets ``aux`` the phone-rate
-        encoder output ``h`` (B, hidden, T_text) that ``forward_smooth`` upsamples."""
+        and M1 / M1-abl. D1 gets ``logw`` None and ``aux`` the D1 head's condition (the encoder's detached
+        duration-predictor input, with S5's stress embedding under D1+S5), and proj_w is not called. M1 and M1-abl get
+        ``aux`` the phone-rate encoder output ``h`` (B, hidden, T_text) that ``forward_smooth`` upsamples."""
         d1 = {} if self.dur_fm is None else {"return_dp_input": True}  # every other arm: the encoder call as before
         if self.dp_stress:
             out = self.encoder(x, x_lengths, spks, None, word_feats, word_idx, dp_stress=stress, **d1)
