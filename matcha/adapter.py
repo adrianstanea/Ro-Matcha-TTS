@@ -20,6 +20,16 @@ S5 (``model.dp_stress``, research/35 §2): the model gets ``dp_stress = {n, dim,
 stress embedding is drawn from that derived seed without touching the global RNG, so every other weight is
 R1-spk's. The data path, the export metadata and the adaptation checks are S2's (the A4′ sidecar, 4 ids).
 
+SPK (``model.spk_enc``, research/35 §7, docs/collab/contract/SPK-brief.md §3): the model gets ``spk_enc = {mode,
+encoder, emb_dim, seed: spk_init_seed(seed)}`` and conditions on ``P(ê)`` (+ ``R[id]`` under ``fused``) instead of
+``spk_emb(id)``. The adapter gets the run's :class:`matcha.spk_ref.SpkRun` (``matcha.train_engine.speaker_encoder``):
+a base run fills the model's table with the per-speaker renormalised train means at ``build_model`` and, every step,
+gives each item the normalised embedding of another train utterance of its speaker (x_ref, drawn from (seed, step,
+item id) without any random generator; the step comes from the engine's ``begin_step`` hook); an adaptation appends
+ē_K to the table (plus the mean ``spk_emb`` row, inert, and a zero ``spk_res`` row under ``fused``) in
+``init_weights`` and uses that row for every item. ``spk_ref`` (encoder, revision, cache manifest sha256, per-speaker
+``{n, ids_sha256}``) is in the adapter state and every export.
+
 Validation is losses only (no synthesis). The engine owns the rest of the M0-M1 contract (Part C of
 docs/collab/contract/M0-M1-engine-brief.md in the dissertation repo):
 
@@ -40,6 +50,7 @@ import hydra
 import torch
 
 from matcha.engine_config import SPEAKER_ARMS, MatchaRunConfig
+from matcha.spk_ref import SpkRun, spk_meta_of, xref_digest
 from ro_tts_data.mel_contract import CONTRACT_V1, MelNormalisation
 from ro_tts_data.speakers import SpeakerMap
 from ro_tts_frontend.s2_labels import check_base_labeller
@@ -48,13 +59,26 @@ from ro_tts_train.init_from import weights_of
 
 FRONTEND_NAME = "ro_tts_frontend"
 DP_STRESS_SEED_SALT = "ro-tts/s5/dp_stress"
+SPK_PROJ_SEED_SALT = "ro-tts/spk/proj"
+
+
+def _derived_seed(salt: str, seed: int) -> int:
+    """The first 8 bytes of sha256("<salt>/<seed>"), big-endian, as a 63-bit integer."""
+    digest = hashlib.sha256(f"{salt}/{seed}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") >> 1
 
 
 def dp_stress_seed(seed: int) -> int:
     """S5: the seed of the duration-predictor stress embedding, derived from the run seed (the same rule in both
     forks): the first 8 bytes of sha256("ro-tts/s5/dp_stress/<seed>"), big-endian, as a 63-bit integer."""
-    digest = hashlib.sha256(f"{DP_STRESS_SEED_SALT}/{seed}".encode()).digest()
-    return int.from_bytes(digest[:8], "big") >> 1
+    return _derived_seed(DP_STRESS_SEED_SALT, seed)
+
+
+def spk_init_seed(seed: int) -> int:
+    """SPK: the init seed of the projection ``spk_proj`` (shared by both SPK modes, so B's and C's are equal at the
+    same run seed): the first 8 bytes of sha256("ro-tts/spk/proj/<seed>"), big-endian, as a 63-bit integer
+    (``dp_stress_seed``'s rule, another salt)."""
+    return _derived_seed(SPK_PROJ_SEED_SALT, seed)
 
 
 def check_base(cfg: MatchaRunConfig, state: dict) -> SpeakerMap | None:
@@ -80,10 +104,13 @@ class MatchaAdapter(TrainAdapter):
         collate_fn=None,
         speakers: SpeakerMap | None = None,
         stress_labels=None,
+        spk: SpkRun | None = None,
     ):
         """``stress_labels``: the loaded A4′ sidecar (``ro_tts_frontend.s2_labels.StressLabelStore``) of an S2 run
         (training, for the export metadata), refused unless its stress ids fit ``model.n_stress_ids`` (4: one row per
-        id, unknown included; S2's ``n_stress``, S5's ``dp_stress.n``); the backend builds the model without."""
+        id, unknown included; S2's ``n_stress``, S5's ``dp_stress.n``); the backend builds the model without.
+        ``spk``: an SPK arm's training set-up (``matcha.train_engine.speaker_encoder``); the backend builds the model
+        without (the export carries the table)."""
         if (speakers is None) != (cfg.model.n_spks == 1):
             raise ValueError(f"n_spks={cfg.model.n_spks} needs {'no ' if cfg.model.n_spks == 1 else 'a '}speaker map")
         want = cfg.data.stress_labels
@@ -91,7 +118,12 @@ class MatchaAdapter(TrainAdapter):
             raise ValueError("the stress-label sidecar is not the one data.stress_labels names")
         if stress_labels is not None:
             stress_labels.check_n_stress(cfg.model.n_stress_ids)  # S5: the DP embedding's rows (dp_stress.n)
-        self.cfg, self.speakers, self.stress_labels = cfg, speakers, stress_labels
+        if spk is not None and cfg.model.spk_enc is None:
+            raise ValueError("a speaker-encoder set-up (spk) needs model.spk_enc")
+        if spk is not None and (spk.adapt_row is not None) != self._adapting_map(speakers):
+            raise ValueError("the speaker-encoder set-up is a base's or an adaptation's, the speaker map the other")
+        self.cfg, self.speakers, self.stress_labels, self.spk = cfg, speakers, stress_labels, spk
+        self._step = None  # SPK base training: the engine's step, from begin_step
         self.val_loader = None
         if val_dataset is not None:
             # as TextMelDataModule.val_dataloader, but in-process: a few batches don't pay for worker startup
@@ -110,7 +142,13 @@ class MatchaAdapter(TrainAdapter):
             model_cfg["n_spks"] = self.speakers.n_rows
         if self.cfg.model.dp_stress is not None:  # S5: the embedding's seed, derived from the run seed
             model_cfg["dp_stress"] = model_cfg["dp_stress"] | {"seed": dp_stress_seed(self.cfg.seed)}
-        return hydra.utils.instantiate(model_cfg)
+        if self.cfg.model.spk_enc is not None:  # SPK: the projection's seed, derived from the run seed
+            model_cfg["spk_enc"] = model_cfg["spk_enc"] | {"seed": spk_init_seed(self.cfg.seed)}
+        model = hydra.utils.instantiate(model_cfg)
+        if self.spk is not None and self.spk.table is not None and not model.spk_ref_table.is_meta:
+            with torch.no_grad():  # a base run's table: the per-speaker renormalised train means (no draws)
+                model.spk_ref_table.copy_(self.spk.table)
+        return model
 
     def check_init(self, state: dict) -> None:
         """Refuse the engine's ``init_from`` source before anything is pinned (``ro_tts_train.init_from``; the
@@ -126,6 +164,8 @@ class MatchaAdapter(TrainAdapter):
         base_map = check_base(self.cfg, state)
         if self._adapting() and base_map.speakers != self.speakers.speakers:
             raise ValueError(f"init_from {self.cfg.engine.init_from} has another speaker map than this run uses")
+        if self.cfg.model.spk_enc is not None:
+            self._check_spk_base(state)
         with torch.device("meta"):
             shell = self.build_model()
         shell.load_state_dict(self._base_weights(state), assign=True)  # strict: keys and shapes
@@ -141,18 +181,48 @@ class MatchaAdapter(TrainAdapter):
             where=f"init_from {self.cfg.engine.init_from}",
         )
 
+    def _check_spk_base(self, state: dict) -> None:
+        """SPK: the base must record the same speaker-embedding cache (``data.spk_emb.sha256``), so E's version cannot
+        change between base and adaptation (brief §3.6)."""
+        meta = spk_meta_of(state)
+        want = self.cfg.data.spk_emb.sha256
+        if meta is None or meta.get("cache_manifest_sha256") != want:
+            got = None if meta is None else meta.get("cache_manifest_sha256")
+            raise ValueError(
+                f"init_from {self.cfg.engine.init_from} records speaker-embedding cache {got!r}, this run's "
+                f"data.spk_emb.sha256 is {want!r}"
+            )
+
     def init_weights(self, model: torch.nn.Module, state: dict) -> None:
         """Weights only, from an export or engine checkpoint (``model``), a Lightning checkpoint (``state_dict``)
         or a bare state dict; strict. With an adaptation speaker, the base's speaker embedding gets the mean of
-        its trained rows appended."""
+        its trained rows appended (SPK: and the table gets ē_K, ``spk_res`` a zero row)."""
         model.load_state_dict(self._base_weights(state))
 
+    @staticmethod
+    def _adapting_map(speakers: SpeakerMap | None) -> bool:
+        return speakers is not None and speakers.adapt_speaker is not None
+
     def _adapting(self) -> bool:
-        return self.speakers is not None and self.speakers.adapt_speaker is not None
+        return self._adapting_map(self.speakers)
 
     def _base_weights(self, state: dict) -> dict:
         weights = weights_of(state)
-        return self.speakers.with_mean_row(weights) if self._adapting() else weights
+        if not self._adapting():
+            return weights
+        weights = self.speakers.with_mean_row(weights)
+        if self.cfg.model.spk_enc is None:
+            return weights
+        if self.spk is None:
+            raise RuntimeError("an SPK adaptation needs its speaker-encoder set-up (ē_K): MatchaAdapter(spk=)")
+        table = weights["spk_ref_table"]
+        if table.shape[0] != len(self.speakers.speakers):
+            raise ValueError(f"need the base's {len(self.speakers.speakers)} table rows, got {table.shape[0]}")
+        out = weights | {"spk_ref_table": torch.cat([table, self.spk.adapt_row.to(table)[None]])}
+        if "spk_res" in weights:  # fused: the new speaker's residual starts at zero
+            res = weights["spk_res"]
+            out["spk_res"] = torch.cat([res, torch.zeros_like(res[:1])])
+        return out
 
     def configure_optimizer(self, model: torch.nn.Module) -> torch.optim.Optimizer:
         out = model.configure_optimizers()
@@ -161,8 +231,9 @@ class MatchaAdapter(TrainAdapter):
         return out["optimizer"]
 
     def state_dict(self) -> dict:
-        """The speaker map, in every checkpoint (empty for the arms without speaker ids)."""
-        return self.speakers.state() if self.speakers else {}
+        """The speaker map, in every checkpoint (empty for the arms without speaker ids); SPK adds ``spk_ref``."""
+        state = self.speakers.state() if self.speakers else {}
+        return state if self.spk is None else state | {"spk_ref": self.spk.meta}
 
     def load_state_dict(self, state: dict) -> None:
         if state != self.state_dict():
@@ -180,6 +251,8 @@ class MatchaAdapter(TrainAdapter):
         data = self.cfg.data
         stats = data.data_statistics
         speakers = self.speakers.export_state() if self.speakers else {"n_spks": 1}
+        if self.spk is not None:  # SPK: the K-isolation record (brief §3.6)
+            speakers = speakers | {"spk_ref": self.spk.meta}
         frontend = {"name": FRONTEND_NAME, "version": FRONTEND_VERSION, "stress_mode": data.stress_mode}
         if data.stress_labels is not None:
             if self.stress_labels is None:
@@ -193,9 +266,39 @@ class MatchaAdapter(TrainAdapter):
             ),
         }
 
+    def begin_step(self, step: int) -> None:
+        """The engine's hook, called right after the per-step reseed and before :meth:`training_step` with the engine's
+        step (``ro_tts_train.TrainAdapter.begin_step``): SPK's x_ref draws are keyed on it."""
+        self._step = step
+
+    def add_spk_ref(self, batch: dict) -> dict:
+        """SPK base training: the batch plus ``spk_ref``, the (B, 192) fp32 ê of each item's x_ref, on the batch's
+        device, and the x_ref ids. No random generator is touched."""
+        if self._step is None:
+            raise RuntimeError(
+                "SPK base training draws x_ref per (seed, step, item): the engine must call begin_step(step) before "
+                "training_step (ro_tts_train.TrainAdapter.begin_step)"
+            )
+        spks = batch["spks"]
+        refs = self.spk.sampler.draw(self.cfg.seed, self._step, batch["ids"], spks.tolist())
+        vectors = self.spk.store.vectors(refs).to(spks.device, non_blocking=True)
+        return batch | {"spk_ref": vectors, "spk_ref_ids": refs}
+
     def training_step(self, model: torch.nn.Module, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
+        if self.spk is None:
+            losses = model.get_losses(batch)
+            return sum(losses.values()), losses  # exactly BaseLightningClass.training_step's total
+        logs = {}
+        if self.spk.sampler is not None:  # base: x_ref; adaptation: every item uses the new speaker's table row
+            batch = self.add_spk_ref(batch)
+            logs["spk/xref_digest"] = xref_digest(batch["spk_ref_ids"])
         losses = model.get_losses(batch)
-        return sum(losses.values()), losses  # exactly BaseLightningClass.training_step's total
+        with torch.no_grad():  # the logged scale of the speaker vector (brief §10.2: a stated confound)
+            spks = batch["spks"].long()
+            logs["spk/norm"] = model._speaker_vector(spks, batch.get("spk_ref")).norm(dim=1).mean()
+            if model.spk_res is not None:
+                logs["spk/res_norm"] = model.spk_res[spks].norm(dim=1).mean()
+        return sum(losses.values()), losses | logs
 
     def validate(self, model: torch.nn.Module, step: int) -> dict[str, float] | None:
         if self.val_loader is None:

@@ -715,6 +715,11 @@ def test_speaker_branch_is_fp32_under_autocast(corpus, arm):
         if SPK[arm][0] == "fused":
             want = want + m.spk_res[spks]
     assert torch.equal(table, want)  # no x_ref: the speaker's table row (validation, synthesis)
+    with torch.no_grad():
+        want_ref = m.spk_proj(ref)
+        if SPK[arm][0] == "fused":
+            want_ref = want_ref + m.spk_res[spks]
+    assert torch.equal(plain, want_ref) and not torch.equal(plain, table)  # with x_ref: P(ê of x_ref), not the row
 
 
 def test_spk_ref_is_refused_without_the_speaker_encoder(corpus):
@@ -1190,18 +1195,55 @@ def test_k_isolation_d_pools_are_the_train_manifests(corpus):
         SpeakerMap.build(BASE, n_spks=len(BASE), adapt_speaker=BASE[0])
 
 
-def test_adaptation_refuses_a_base_from_another_cache(corpus, engine_runs, tmp_path):
-    from matcha.train_engine import speaker_encoder, speaker_map
-
+def _other_cache_base(engine_runs, tmp_path) -> tuple[Path, dict]:
     base = torch.load(_export(engine_runs["round3_spk_enc"].base), weights_only=True)
     base["spk_ref"] = base["spk_ref"] | {"cache_manifest_sha256": "e" * 64}
     bad = tmp_path / "other-cache.pt"
     torch.save(base, bad)
+    return bad, base
+
+
+def test_adaptation_set_up_refuses_a_base_from_another_cache(corpus, engine_runs, tmp_path):
+    from matcha.train_engine import speaker_encoder, speaker_map
+
+    bad, _ = _other_cache_base(engine_runs, tmp_path)
     cfg = compose(*_adapt_overrides("round3_spk_enc", corpus, bad), f"run_root={tmp_path}", "run_label=run")
+    with pytest.raises(ValueError, match="cache_manifest_sha256"):
+        speaker_encoder(cfg, speaker_map(cfg))
+
+
+def test_check_init_refuses_a_base_from_another_cache(corpus, engine_runs, tmp_path):
+    from matcha.train_engine import speaker_encoder, speaker_map
+
+    good = _dir(engine_runs["round3_spk_enc"].base)
+    cfg = compose(*_adapt_overrides("round3_spk_enc", corpus, good), f"run_root={tmp_path}", "run_label=run")
     speakers = speaker_map(cfg)
-    with pytest.raises(ValueError, match="spk_emb"):
-        spk = speaker_encoder(cfg, speakers)
-        MatchaAdapter(cfg, speakers=speakers, spk=spk).check_init(base)
+    adapter = MatchaAdapter(cfg, speakers=speakers, spk=speaker_encoder(cfg, speakers))
+    adapter.check_init(torch.load(_export(engine_runs["round3_spk_enc"].base), weights_only=True))  # the real base
+    _, other = _other_cache_base(engine_runs, tmp_path)
+    with pytest.raises(ValueError, match=r"data\.spk_emb\.sha256"):
+        adapter.check_init(other)
+
+
+def test_base_set_up_refuses_a_train_manifest_the_cache_was_not_built_from(corpus, tmp_path):
+    from matcha.train_engine import speaker_encoder, speaker_map
+
+    fewer = _write_jsonl(tmp_path / "train_fewer.jsonl", corpus.rows["train"][:-1])  # every row cached, one missing
+    cfg = compose(*spk_overrides("round3_spk_enc", corpus, train=fewer))
+    with pytest.raises(ValueError, match="no split built from this train manifest"):
+        speaker_encoder(cfg, speaker_map(cfg))
+
+
+def test_base_training_is_refused_without_the_engine_hook(corpus, tmp_path, monkeypatch):
+    from matcha.train_engine import build_engine
+
+    from ro_tts_train import TrainAdapter
+
+    monkeypatch.delattr(TrainAdapter, "begin_step", raising=False)
+    cfg = compose(*_engine_overrides("round3_spk_enc", corpus), f"run_root={tmp_path}", "run_label=run")
+    with pytest.raises(RuntimeError, match="begin_step"):
+        build_engine(cfg)
+    assert not _dir(tmp_path).exists()
 
 
 def test_a_pool_of_one_is_refused():

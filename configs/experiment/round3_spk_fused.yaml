@@ -1,0 +1,16 @@
+# @package _global_
+# Round 3 SPK arm C (research/35 §7, docs/collab/contract/SPK-brief.md): arm B (experiment=round3_spk_enc) plus a
+# per-speaker residual: spks = P(ê) + R[id], R a new (n_spks, 64) table, zero at init and drawing nothing, so C equals B
+# bitwise at init at the same seed (gate C≡B). An adaptation appends a zero row of R for the new speaker.
+#   python -m matcha.train_engine experiment=round3_spk_fused seed=<s> \
+#       data.spk_emb.cache=/store/cache/spk_emb/<dir>/MANIFEST.json data.spk_emb.sha256=<hex>
+defaults:
+  - round3_spk_enc
+  - _self_
+
+arm: round3_spk_fused
+tags: ["swara1", "round3", "spk", "spk_fused"]
+run_name: round3-spk-fused
+model:
+  spk_enc:
+    mode: fused

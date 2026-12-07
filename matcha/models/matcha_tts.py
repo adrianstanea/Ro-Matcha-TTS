@@ -59,6 +59,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         n_stress=0,
         word_features=None,
         dp_stress=None,
+        spk_enc=None,
     ):
         super().__init__()
 
@@ -67,6 +68,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         # dim 0 (every other arm) adds nothing.
         # S5: ``dp_stress`` is ``model.dp_stress`` plus the derived ``seed`` (matcha.adapter.dp_stress_seed), or None
         # (every other arm): ``stress`` ids then go to the duration predictor only, and the encoder gets none.
+        # SPK: ``spk_enc`` is ``model.spk_enc`` plus the derived ``seed`` (matcha.adapter.spk_init_seed), or None (every
+        # other arm, and then nothing below changes): see the end.
         wf = dict(word_features or {})
         word_dim = int(wf.get("dim", 0))
         if word_dim > 0:
@@ -113,6 +116,43 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         )
 
         self.update_data_statistics(data_statistics)
+
+        # SPK (research/35 §7, SPK brief §3.2): built last and only under SPK, so every module above initialises
+        # exactly as R1-spk's, spk_emb included (gate D0b; spk_emb stays built and unused). The table of reference
+        # embeddings (base: the per-speaker renormalised train means; adaptation: + ē_K) is a persistent fp32 buffer
+        # filled by the adapter, drawing nothing; P is nn.Linear's default init drawn from the derived seed inside
+        # fork_rng; C's residual R is zero and draws nothing.
+        self.spk_mode = None
+        if spk_enc is not None:
+            se = dict(spk_enc)
+            if n_spks <= 1:
+                raise ValueError("spk_enc needs speaker ids (n_spks > 1)")
+            if se.get("mode") not in ("enc", "fused"):
+                raise ValueError(f"spk_enc {se}: mode must be enc or fused")
+            if "seed" not in se:  # only MatchaAdapter.build_model adds it; the configs have no seed key
+                raise ValueError(
+                    "spk_enc needs its init seed, matcha.adapter.spk_init_seed(run seed): build the model with "
+                    "MatchaAdapter.build_model"
+                )
+            emb_dim = int(se["emb_dim"])
+            self.register_buffer("spk_ref_table", torch.zeros(n_spks, emb_dim, dtype=torch.float32))
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(se["seed"])
+                self.spk_proj = torch.nn.Linear(emb_dim, spk_emb_dim)
+            self.spk_res = torch.nn.Parameter(torch.zeros(n_spks, spk_emb_dim)) if se["mode"] == "fused" else None
+            self.spk_mode = se["mode"]
+
+    def _speaker_vector(self, spks, spk_ref=None):
+        """SPK: ``spks`` (B,) speaker rows -> (B, spk_emb_dim) fp32: ``P(ê)`` (+ ``R[id]`` under C), ê = ``spk_ref``
+        (B, emb_dim) when given (base training: the x_ref embeddings), else the speaker's table row (validation,
+        adaptation, synthesis). fp32 with autocast off, as R1-spk's embedding lookup gives fp32."""
+        spks = spks.long()
+        with torch.autocast(device_type=spks.device.type, enabled=False):
+            ref = self.spk_ref_table[spks] if spk_ref is None else spk_ref.float()
+            out = self.spk_proj(ref)
+            if self.spk_res is not None:
+                out = out + self.spk_res[spks]
+        return out
 
     def _encode(self, x, x_lengths, spks, stress, word_feats, word_idx):
         """The text encoder, with ``stress`` routed: S5 gives the ids to the duration predictor only; every other arm
@@ -177,8 +217,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         t = dt.datetime.now()
 
         if self.n_spks > 1:
-            # Get speaker embedding
-            spks = self.spk_emb(spks.long())
+            # Get speaker embedding (SPK: the encoder path, from the speaker's table row)
+            spks = self.spk_emb(spks.long()) if self.spk_mode is None else self._speaker_vector(spks)
 
         # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
         mu_x, logw, x_mask = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
@@ -228,6 +268,7 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         stress=None,
         word_feats=None,
         word_idx=None,
+        spk_ref=None,
     ):
         """
         Computes 3 losses:
@@ -251,10 +292,14 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             spks (torch.Tensor, optional): speaker ids.
                 shape: (batch_size,)
             word_feats, word_idx (torch.Tensor, optional): H3.1 word features, as in ``synthesise``.
+            spk_ref (torch.Tensor, optional): SPK only: the (B, emb_dim) normalised embeddings of each item's x_ref
+                (base training); None uses the speaker's table row. Refused for every other arm.
         """
+        if spk_ref is not None and self.spk_mode is None:
+            raise ValueError("spk_ref given, but this model has no speaker encoder path (model.spk_enc)")
         if self.n_spks > 1:
             # Get speaker embedding
-            spks = self.spk_emb(spks)
+            spks = self.spk_emb(spks) if self.spk_mode is None else self._speaker_vector(spks, spk_ref)
 
         # Get encoder_outputs `mu_x` and log-scaled token durations `logw`
         mu_x, logw, x_mask = self._encode(x, x_lengths, spks, stress, word_feats, word_idx)
