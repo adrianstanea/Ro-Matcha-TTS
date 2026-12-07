@@ -7,7 +7,14 @@ import torch.nn.functional as F
 
 import matcha.utils.monotonic_align as monotonic_align  # pylint: disable=consider-using-from-import
 from matcha import utils
-from matcha.arm_cells import NO_SPK_D1_CELL, NO_SPK_M1_CELL
+from matcha.arm_cells import (
+    NO_SPK_CROP,
+    NO_SPK_D1_CELL,
+    NO_SPK_H31_CELL,
+    NO_SPK_M1_CELL,
+    NO_SPK_S2_CELL,
+    NO_SPK_S5_CELL,
+)
 from matcha.models.baselightningmodule import BaseLightningClass
 from matcha.models.components.duration_predictors import build_duration_fm
 from matcha.models.components.flow_matching import CFM, check_sfm_alpha
@@ -81,6 +88,18 @@ class MatchaTTS(BaseLightningClass):  # 🍵
             raise ValueError(f"SPK (spk_enc) with D1 (duration_predictor): {NO_SPK_D1_CELL}")
         if spk_enc is not None and sfm is not None:
             raise ValueError(f"SPK (spk_enc) with M1 (sfm): {NO_SPK_M1_CELL}")
+        # ... and none with S2, S5 or H3.1, nor a decoder crop (SPK brief §3.5; REVIEW collab/review fe92669): refused
+        # here too, not only by the config
+        if spk_enc is not None:
+            spk_word_dim = int(dict(word_features or {}).get("dim", 0))
+            if n_stress > 0:
+                raise ValueError(f"SPK (spk_enc) with S2 stress ids (n_stress {n_stress}): {NO_SPK_S2_CELL}")
+            if dp_stress is not None:
+                raise ValueError(f"SPK (spk_enc) with S5 (dp_stress): {NO_SPK_S5_CELL}")
+            if spk_word_dim > 0:
+                raise ValueError(f"SPK (spk_enc) with H3.1 word features (dim {spk_word_dim}): {NO_SPK_H31_CELL}")
+            if out_size is not None:
+                raise ValueError(f"SPK (spk_enc) with out_size {out_size}: {NO_SPK_CROP}")
 
         self.save_hyperparameters(logger=False)
         # H3.1 B1: ``word_features`` is ``model.word_features`` (matcha.engine_config.WordFeaturesModel); None or

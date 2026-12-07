@@ -1,4 +1,5 @@
 import math
+import numbers
 from abc import ABC
 
 import torch
@@ -12,8 +13,10 @@ log = get_pylogger(__name__)
 
 def check_sfm_alpha(alpha) -> float:
     """SFM's inference scale as a float: finite and >= 1 (arXiv:2505.12226 §3.2.3); NaN, inf, below 1 and bools are
-    refused. The one check for the model, ``sfm_start`` and ``matcha.backend``."""
-    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (math.isfinite(alpha) and alpha >= 1):
+    refused. Any real number is taken, numpy's scalars included (``numbers.Real``; REVIEW collab/review 59d9d41 note
+    5). The one check for the model, ``sfm_start`` and ``matcha.backend``."""
+    real = isinstance(alpha, numbers.Real) and not isinstance(alpha, bool)
+    if not real or not (math.isfinite(alpha) and alpha >= 1):
         raise ValueError(f"SFM needs a finite alpha >= 1 (arXiv:2505.12226 §3.2.3), got {alpha!r}")
     return float(alpha)
 

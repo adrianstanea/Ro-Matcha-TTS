@@ -11,7 +11,9 @@ commit as the refusals; each refusal was mutation-checked (the commit message li
 - **Registry independence.** The config refusal does not rest on the arm registries: with ``SPK_ARMS`` wrongly holding
   a D1 or an M1 arm (so every per-arm check passes), the combined config is still refused, by the cell.
 - **Model refusal.** ``MatchaTTS`` built with ``spk_enc`` and ``duration_predictor``, or ``spk_enc`` and ``sfm`` (both
-  modes), seeds included as ``MatchaAdapter.build_model`` passes them, raises a ValueError naming the cell.
+  modes), seeds included as ``MatchaAdapter.build_model`` passes them, raises a ValueError naming the cell. Added after
+  REVIEW (collab/review fe92669): ``spk_enc`` with S2's ``n_stress`` > 0, S5's ``dp_stress``, H3.1's word features (no
+  cells, SPK brief §3.5) or an ``out_size`` crop is refused at the build too, and so is ``spk_enc`` with one speaker.
 - **Registries.** D1_ARMS, M1_ARMS, SPK_ARMS, DP_STRESS_ARMS (S5) and the H3.1 arm are pairwise disjoint, except D1 and
   S5, which share exactly round3_d1_s5 (the signed D1+S5 cell, research/35 §4).
 - **Every experiment config.** Every engine experiment under ``configs/experiment`` (a file with a top-level ``arm``)
@@ -41,8 +43,15 @@ from _m1_probe import LABELS  # noqa: E402
 from _m1_probe import build as build_arm  # noqa: E402
 from _m1_probe import cfg as arm_cfg  # noqa: E402
 from matcha import engine_config  # noqa: E402
-from matcha.adapter import d1_init_seed, m1_init_seed, spk_init_seed  # noqa: E402
-from matcha.arm_cells import NO_SPK_D1_CELL, NO_SPK_M1_CELL  # noqa: E402
+from matcha.adapter import d1_init_seed, dp_stress_seed, m1_init_seed, spk_init_seed  # noqa: E402
+from matcha.arm_cells import (  # noqa: E402
+    NO_SPK_CROP,
+    NO_SPK_D1_CELL,
+    NO_SPK_H31_CELL,
+    NO_SPK_M1_CELL,
+    NO_SPK_S2_CELL,
+    NO_SPK_S5_CELL,
+)
 from matcha.engine_config import D1_ARMS, DP_STRESS_ARMS, M1_ARMS, SPK_ARMS  # noqa: E402
 
 CACHE = ["data.spk_emb.cache=/store/cache/spk_emb/x/MANIFEST.json", "data.spk_emb.sha256=" + "c" * 64]
@@ -167,6 +176,45 @@ def test_model_refuses_spk_with_d1_or_m1(other, base):
     both = {"n_spks": 16, key: oth[key] | {"seed": seed}, "spk_enc": SPK_MODEL | {"seed": spk_init_seed(1)}}
     with pytest.raises(InstantiationException, match=cell) as refused:
         hydra.utils.instantiate((spk if base == "spk" else oth) | both)
+    assert isinstance(refused.value.__cause__, ValueError)
+
+
+def _spk_model() -> dict:
+    """round3_spk_enc's model config with the seed ``MatchaAdapter.build_model`` adds."""
+    spk = arm_cfg("round3_spk_enc", *CACHE).model.model_dump(by_alias=True)
+    return spk | {"spk_enc": SPK_MODEL | {"seed": spk_init_seed(1)}}
+
+
+@pytest.mark.parametrize("cell", ["S2", "S5", "H3.1", "crop"])
+def test_model_refuses_spk_with_s2_s5_h31_or_a_crop(cell):
+    """REVIEW collab/review fe92669: SPK brief §3.5's other refusals hold at the model build too, not only in the
+    config. The SPK arm's model config plus one block of another arm (S2's ``n_stress`` 4, S5's ``dp_stress`` with its
+    derived seed, H3.1's ``word_features``) or a decoder crop; the message names the missing cell (the crop: the
+    brief's rule). Mutation: each refusal removed in turn."""
+    import hydra
+
+    if cell == "S2":
+        extra, msg = {"n_stress": 4}, NO_SPK_S2_CELL
+    elif cell == "S5":
+        dp = arm_cfg("round2_s5").model.model_dump(by_alias=True)["dp_stress"]
+        extra, msg = {"dp_stress": dp | {"seed": dp_stress_seed(1)}}, NO_SPK_S5_CELL
+    elif cell == "H3.1":
+        wf = arm_cfg("h31_b1").model.model_dump(by_alias=True)["word_features"]
+        extra, msg = {"word_features": wf}, NO_SPK_H31_CELL
+    else:
+        extra, msg = {"out_size": 172}, NO_SPK_CROP
+    with pytest.raises(InstantiationException, match=re.escape(msg)) as refused:
+        hydra.utils.instantiate(_spk_model() | extra)
+    assert isinstance(refused.value.__cause__, ValueError)
+
+
+def test_model_refuses_spk_with_one_speaker():
+    """REVIEW collab/review fe92669: the build-time ``n_spks <= 1`` refusal of ``spk_enc``. Mutation: the check removed
+    (a one-row table would then build)."""
+    import hydra
+
+    with pytest.raises(InstantiationException, match=re.escape("spk_enc needs speaker ids (n_spks > 1)")) as refused:
+        hydra.utils.instantiate(_spk_model() | {"n_spks": 1})
     assert isinstance(refused.value.__cause__, ValueError)
 
 

@@ -207,7 +207,13 @@ class FlowMatchingDurationPrediction(nn.Module):
 
     def compute_loss(self, x1, enc_outputs, mask):
         """The conditional flow-matching loss on the target log-durations ``x1`` (B, 1, T_text), in fp32. Draws
-        ``t`` (``torch.rand``) and ``z`` (``torch.randn_like``) from the global RNG, as upstream."""
+        ``t`` (``torch.rand``) and ``z`` (``torch.randn_like``) from the global RNG, as upstream.
+
+        The loss depends on padding, as upstream's does (``stoc_dur`` 4c35836, kept for parity; REVIEW collab/review
+        59d9d41 note 4): the target velocity ``u`` is not masked, so each padded token adds ``|(1 - sigma_min) z|^2``
+        (our collate pads ``x1`` with zeros, and the masked estimator output is 0 there) to the sum, while the
+        denominator counts only the valid tokens. So a batch's loss depends on its padding. Not changed: masking ``u``
+        would break bitwise parity with upstream."""
         self._check_condition(enc_outputs)
         with torch.autocast(device_type=enc_outputs.device.type, enabled=False):
             # no enc_outputs.detach() (upstream line 204; THESIS ruling, research/35 §4.1): the caller detaches x_dp,
@@ -222,6 +228,8 @@ class FlowMatchingDurationPrediction(nn.Module):
             z = torch.randn_like(x1)
 
             y = (1 - (1 - self.sigma_min) * t) * z + t * x1
+            # u is unmasked, as upstream (stoc_dur 4c35836): padded tokens (x1 = 0 from our zero-padding collate) add
+            # |(1 - sigma_min) z|^2 to the sum below, so the loss depends on padding; kept for upstream parity
             u = x1 - (1 - self.sigma_min) * z
 
             loss = F.mse_loss(self.estimator(y, mask, enc_outputs, t.squeeze(), extra), u, reduction="sum") / (

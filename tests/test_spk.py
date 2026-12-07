@@ -928,6 +928,7 @@ def _rewrite_manifest(cache: Path, edit) -> None:
         ("record_differs", "record"),
         ("manifest_judge_differs", "differs from MANIFEST"),
         ("judge_bytes_differ", "judge"),
+        ("judge_file_elsewhere", "not train.emb.npz's judge record"),
         ("format", "format"),
         ("manifest_encoder", "encoder/revision"),
         ("manifest_revision", "encoder/revision"),
@@ -961,6 +962,14 @@ def test_store_refusals(corpus, tmp_path, case, match):
         kw["tweak"] = lambda d: _rewrite_manifest(d, lambda m: m["splits"]["train"]["judge"].update(device="cuda"))
     elif case == "judge_bytes_differ":  # the same record, re-serialised: not the bytes the MANIFEST hashed
         kw["tweak"] = lambda d: Path(f"{d / 'train.emb.npz'}.judge.json").write_text(json.dumps(ecapa_record()))
+    elif case == "judge_file_elsewhere":  # REVIEW collab/review fe92669: the MANIFEST names another split's judge file,
+        # byte-identical (one record for every split), so only the path clause of the judge check can refuse it
+        def elsewhere(d):
+            other = d / "val.emb.npz.judge.json"
+            assert other.read_bytes() == Path(f"{d / 'train.emb.npz'}.judge.json").read_bytes()
+            _rewrite_manifest(d, lambda m: m["splits"]["train"].update(judge_file=other.name))
+
+        kw["tweak"] = elsewhere
     elif case == "format":
         kw["tweak"] = lambda d: _rewrite_manifest(d, lambda m: m.update(format="ro_tts.spk_emb/0"))
     elif case == "manifest_encoder":

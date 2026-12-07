@@ -28,7 +28,11 @@ licence: research use only, so no upstream file is stored in this repository).
   arithmetic differs, a tolerance THESIS fixes after the declared dry run (``python tests/test_m1.py m1a-dry``);
   (iv, added) the whole model with precomputed durations (upstream ``MatchaTTS.forward``/``synthesise`` against ours):
   the seven losses, the values, every gradient, and the batch-1 synthesis at alpha 1 and 2.5. ``M1A_SHA256`` pins our
-  outputs, so the normal suite needs neither upstream code nor torchdiffeq (the G1a pattern).
+  outputs, so the normal suite needs neither upstream code nor torchdiffeq (the G1a pattern). The pins reproduce only in
+  the staria container image (bogdan/ro-tts-matcha, NGC torch 2.6.0a0+df5bbc09d1.nv24.12, CPU): on stock torch
+  2.6.0+cpu the hashes differ (REVIEW collab/review 59d9d41). They cover fp32 on the CPU only, with batch-1 synthesis
+  (``sample/*`` and the model case's synthesis; the loss cases are batch 3 and 1): no fp16 and no batched synthesis
+  is pinned (more pins need torchdiffeq, which is not approved).
 - **M1a-info (informational; no tolerance yet).** With the mu slot zero, the decoder's output does not depend on the
   slot's input weights: ``python tests/test_m1.py m1a-info`` reports the largest difference after re-randomising them.
 - **M1b (analytic).** (i) For X_h = c y + s n (n independent of y, F x T = 80 x 4000): t_h within 0.01 of c and
@@ -183,6 +187,8 @@ M1A_PINNED = {"n_timesteps": 10, "temperature": 0.667}
 # computed by `python tests/test_m1.py m1a <upstream dir>` (bitwise equality to upstream asserted first, every case):
 # staria, bogdan/ro-tts-matcha:latest, CPU, torch 2.6.0a0+df5bbc09d1.nv24.12, torchdiffeq 0.2.5 (throwaway env),
 # 2026-12-06. Every case, (iii) included, was bitwise equal to upstream, so no tolerance was needed.
+# Scope (REVIEW collab/review 59d9d41): these reproduce only in that image (stock torch 2.6.0+cpu gives other hashes),
+# and they cover fp32 on the CPU only, synthesis at batch 1 (the loss cases at batch 3 and 1); nothing fp16 or batched.
 M1A_SHA256 = {
     "loss/3": "00601ce22da35ea92402719aae1bf674fe6b0b7ffcbd8ed050cdb5d1f04626f7",
     "loss/1": "4105cdfecb0eaef9527b7510e7346713762416063609f74ed717bf25ffd50f19",
@@ -730,6 +736,10 @@ def m1a_pinned():
 
 @pytest.mark.parametrize("case", list(M1A_SHA256))
 def test_m1a_outputs_pinned(m1a_pinned, case):
+    """Our M1a outputs against ``M1A_SHA256``. The pins reproduce only in the staria container image
+    (bogdan/ro-tts-matcha, NGC torch 2.6.0a0+df5bbc09d1.nv24.12, CPU; on stock torch 2.6.0+cpu REVIEW found them to
+    differ), and they cover fp32 only, with batch-1 synthesis (the loss cases at batch 3 and 1): no fp16 and no batched
+    synthesis (REVIEW collab/review 59d9d41)."""
     assert M1A_SHA256[case] is not None, "M1A_SHA256 not pinned yet: run `python tests/test_m1.py m1a <dir>`"
     assert _sha_tensors(m1a_pinned[case]) == M1A_SHA256[case]
 
@@ -876,6 +886,32 @@ def test_m1b_delta_clamps_exactly_when_the_scaled_sum_exceeds_one():
         cfm.sfm_start(xp, tp, ls, torch.zeros_like(xp), 0.5)
 
 
+def test_m1b_start_state_is_the_closed_form():
+    """REVIEW collab/review 59d9d41 note 3, on synthetic values (no manifest): ``sfm_start``'s noise coefficient and
+    start state equal their closed form in float64, X_t~ = sqrt(max((1 - (1 - sigma_min) t~)^2 - sigma2~, 0)) x0 +
+    alpha X_h / Delta, on items whose Delta is 1 (coefficients 0.26-0.89, far from their squares); a clamped item
+    (Delta > 1) keeps at most the fp32 rounding residue (research/35 §5.3). Mutation: the coefficient squared (the
+    sqrt dropped)."""
+    cfm = _field_cfm()
+    g = torch.Generator().manual_seed(71)
+    tp = torch.tensor([0.3, 0.1, 0.6]).view(3, 1, 1)
+    ls = torch.log(torch.tensor([0.04, 0.01, 0.09])).view(3, 1, 1)
+    xp, x0 = torch.randn(3, 80, 8, generator=g), 0.667 * torch.randn(3, 80, 8, generator=g)
+    for alpha, clamped in ((1.0, [False] * 3), (1.5, [False, False, True])):
+        start, _, info = cfm.sfm_start(xp, tp, ls, x0, alpha)
+        s2 = torch.exp(ls).double()
+        delta = torch.clamp(alpha * (torch.sqrt(s2) + (1 - SIGMA_MIN) * tp.double()), min=1.0)
+        assert (delta.reshape(-1) > 1).tolist() == clamped
+        t_tilde, s2_tilde = alpha * tp.double() / delta, alpha**2 * s2 / delta**2
+        coef = torch.sqrt(torch.clamp((1 - (1 - SIGMA_MIN) * t_tilde) ** 2 - s2_tilde, min=0.0))
+        free = ~torch.tensor(clamped)
+        assert bool((coef.reshape(-1)[free] > 0.25).all())
+        torch.testing.assert_close(info["noise_coef"].double()[free], coef.reshape(-1)[free], rtol=1e-5, atol=1e-7)
+        want = coef * x0.double() + alpha * xp.double() / delta
+        torch.testing.assert_close(start.double()[free], want[free], rtol=1e-5, atol=1e-6)
+        assert bool((info["noise_coef"][~free] <= 1e-3).all())
+
+
 # === M1c: determinism ==============================================================================================
 
 
@@ -983,6 +1019,19 @@ def test_alpha_must_be_finite_and_at_least_one():
     for bad in (float("nan"), float("inf")):
         with pytest.raises(ValueError, match="finite alpha >= 1"):
             cfm.sfm_start(xp, tp, ls, torch.zeros_like(xp), bad)
+
+
+def test_alpha_takes_numpy_reals():
+    """REVIEW collab/review 59d9d41 note 5: any real non-bool number is an alpha, numpy's scalars included (np.float32
+    is no ``float`` subclass), with the same range checks. Mutation: back to ``isinstance(alpha, (int, float))``."""
+    import numpy as np
+
+    for good, want in ((np.float32(2.5), 2.5), (np.float64(1.0), 1.0), (np.int64(2), 2.0), (np.float16(1.5), 1.5)):
+        got = check_sfm_alpha(good)
+        assert type(got) is float and got == want, good
+    for bad in (np.float32("nan"), np.float32("inf"), np.float32(0.5), np.int64(0), np.bool_(True)):
+        with pytest.raises(ValueError, match="finite alpha >= 1"):
+            check_sfm_alpha(bad)
 
 
 def test_legacy_synthesis_entry_points_refuse_m1():
