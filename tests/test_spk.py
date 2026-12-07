@@ -866,6 +866,7 @@ def _rewrite_manifest(cache: Path, edit) -> None:
         ("npz_changed", "npz"),
         ("record_differs", "record"),
         ("manifest_judge_differs", "differs from MANIFEST"),
+        ("judge_bytes_differ", "judge"),
         ("format", "format"),
         ("manifest_encoder", "encoder/revision"),
         ("manifest_revision", "encoder/revision"),
@@ -897,6 +898,8 @@ def test_store_refusals(corpus, tmp_path, case, match):
         )
     elif case == "manifest_judge_differs":  # judge.json untouched (its sha256 holds), the MANIFEST's copy edited
         kw["tweak"] = lambda d: _rewrite_manifest(d, lambda m: m["splits"]["train"]["judge"].update(device="cuda"))
+    elif case == "judge_bytes_differ":  # the same record, re-serialised: not the bytes the MANIFEST hashed
+        kw["tweak"] = lambda d: Path(f"{d / 'train.emb.npz'}.judge.json").write_text(json.dumps(ecapa_record()))
     elif case == "format":
         kw["tweak"] = lambda d: _rewrite_manifest(d, lambda m: m.update(format="ro_tts.spk_emb/0"))
     elif case == "manifest_encoder":
