@@ -456,6 +456,20 @@ def test_d0b_preexisting_state_and_rng_are_r1spks(corpus, arm):
     assert len(cuda_m) == len(cuda_r1) and all(torch.equal(a, b) for a, b in zip(cuda_m, cuda_r1, strict=True))
 
 
+@pytest.mark.parametrize("arm", list(SPK))
+def test_d0b_build_seeds_cuda_exactly_as_r1spk(corpus, arm, monkeypatch):
+    """D0b's CUDA half, checkable without a GPU: building an SPK arm makes the same CUDA seeding calls as
+    building R1-spk (torch.manual_seed queues a lazy CUDA reseed that fork_rng(devices=[]) does not undo).
+    Mutation: ``torch.manual_seed`` in place of ``torch.default_generator.manual_seed`` in the SPK block."""
+    calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda s: calls.append(("all", int(s))))
+    monkeypatch.setattr(torch.cuda, "manual_seed", lambda s: calls.append(("one", int(s))))
+    build("round1_spk", corpus)
+    r1_calls, calls[:] = list(calls), []
+    build(arm, corpus)
+    assert calls == r1_calls
+
+
 def test_d0b_b_and_c_share_the_projection_and_c_residual_is_zero(corpus):
     _, _, b, _, _ = build("round3_spk_enc", corpus)
     _, _, c, _, _ = build("round3_spk_fused", corpus)

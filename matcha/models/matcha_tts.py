@@ -136,8 +136,10 @@ class MatchaTTS(BaseLightningClass):  # 🍵
                 )
             emb_dim = int(se["emb_dim"])
             self.register_buffer("spk_ref_table", torch.zeros(n_spks, emb_dim, dtype=torch.float32))
+            # Seed the CPU generator only: torch.manual_seed would also (lazily) reseed CUDA, which
+            # fork_rng(devices=[]) does not restore, so D0b's post-build CUDA RNG would not be R1-spk's.
             with torch.random.fork_rng(devices=[]):
-                torch.manual_seed(se["seed"])
+                torch.default_generator.manual_seed(se["seed"])
                 self.spk_proj = torch.nn.Linear(emb_dim, spk_emb_dim)
             self.spk_res = torch.nn.Parameter(torch.zeros(n_spks, spk_emb_dim)) if se["mode"] == "fused" else None
             self.spk_mode = se["mode"]
