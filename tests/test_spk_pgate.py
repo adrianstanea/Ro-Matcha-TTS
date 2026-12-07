@@ -1,6 +1,7 @@
 """SPK P-gate checklist (docs/collab/contract/SPK-brief.md §6 "P0-P5" and D0b "CUDA at P0", §3.5; modelled on
 tests/test_m1_pgate.py of the M1 arm): what the CPU gates cannot settle. Each runs on the CPU now and is the V100 check
-under ``MATCHA_TEST_DEVICE=cuda`` (the P-gate driver sets it; with cuda present it is the default here too). The data
+under ``MATCHA_TEST_DEVICE=cuda`` (the P-gate driver sets it; the default is cpu, as in tests/test_spk.py, so the two
+files never run on different devices in one session). The data
 is tests/test_spk.py's synthetic corpus and embedding cache (built under ``tmp_path``; no corpus audio, text or
 embedding is read), and the builds are test_spk.py's (``set_seed``, then the adapter with the SPK set-up).
 
@@ -54,7 +55,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-DEVICE = os.environ.get("MATCHA_TEST_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = os.environ.get("MATCHA_TEST_DEVICE", "cpu")  # as tests/test_spk.py, whose A0-A3 the P-gate counts on
 assert DEVICE in ("cpu", "cuda"), DEVICE
 AMP_DTYPE = torch.float16 if DEVICE == "cuda" else torch.bfloat16
 pytestmark = pytest.mark.skipif(DEVICE == "cuda" and not torch.cuda.is_available(), reason="needs a GPU")
@@ -109,10 +110,11 @@ def _to(batch: dict) -> dict:
 
 
 @pytest.mark.parametrize("arm", list(ARMS))
-def test_ii_speaker_path_under_autocast_and_grad_scaler(corpus, arm):
+def test_ii_speaker_path_under_autocast_and_grad_scaler(corpus, arm, monkeypatch):
     mode = ARMS[arm]
-    if DEVICE == "cuda":
-        torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
+    if DEVICE == "cuda":  # restored after the test (monkeypatch)
+        monkeypatch.setattr(torch.backends.cudnn, "deterministic", True)
+        monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
     _, ad, model, _, _ = _spk().build(arm, corpus)
     model = model.to(DEVICE).train()
     batch = _to(_spk().fixed_batch(corpus))

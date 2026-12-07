@@ -12,7 +12,8 @@ be ``--sha256`` before anything runs) for ``--steps`` steps, logging every step 
 is ``smoke-matcha``, as scripts/m1_smoke.py; ``engine.experiment=null`` among the overrides runs everything untracked
 (and the training processes then get no ``MLFLOW_TRACKING_URI``). Then, in the same process (so on the same GPU and in
 the same container), the P4 baseline: R1-spk (``experiment=round1_spk``, the same seed and overrides, no E cache) for
-``--baseline-steps`` steps (default: ``--steps``, so both step times come from the same window), always untracked, in
+``--baseline-steps`` steps (default: ``--steps``, so both step times come from the same window), tracked exactly when
+the arm is (both then log every step to the same MLflow server, so the step-time ratio carries no logging bias), in
 ``<out>/baseline_round1_spk``. Nothing is synthesised, and no RoTTS-Eval/Dev data or feature is read: an override
 naming RoTTS data is refused; nothing is written into the E cache.
 
@@ -47,7 +48,9 @@ directory's name), ``ro_tts.spk_emb_manifest_sha256``, ``ro_tts.spk_emb_mlflow_r
 ``ro_tts.provisional_cache`` (true with ``--provisional-cache``), ``ro_tts.pgate``, ``ro_tts.smoke_verdict``,
 ``ro_tts.grad_scaler_flag`` and ``ro_tts.p4_baseline`` (how the baseline was measured); the ``smoke/*`` summary
 metrics; and the verdict JSON as the artifact ``spk_smoke.json`` (best effort: a failed upload is recorded, not a
-failure). The engine itself logs every training row (``spk/norm`` included) to the run.
+failure); ``ro_tts.p4_baseline_run`` names the baseline's own run (same experiment), which gets
+``ro_tts.engineering_only=true``, its own note (``BASELINE_NOTE``), ``ro_tts.pgate=spk-p0-p5-smoke-p4-baseline`` and
+``ro_tts.p4_baseline_of`` (the arm's run). The engine itself logs every training row (``spk/norm`` included) to both.
 
 The global RNG of this process is forked around the rebuild. Paths are resolved before the runs (the engine runs from
 the fork directory). An ``--out`` that is not empty is refused, so an old run is never resumed instead of rerun; so are
@@ -72,13 +75,14 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from s5_smoke import finite_tensors, last_checkpoint, read_rows, steady_s_per_step  # noqa: E402
 
-ARMS = {"round3_spk_enc": "enc", "round3_spk_fused": "fused"}
+ARMS = {"round3_spk_enc": "enc", "round3_spk_fused": "fused", "round3_spk_enc_cam": "enc"}  # _cam: the fallback
 BASELINE_ARM = "round1_spk"
 EXPERIMENT = "smoke-matcha"
 UNTRACKED = "engine.experiment=null"
 RESERVED = ("seed", "experiment", "engine.run_dir", "engine.max_steps", "engine.log_every", "engine.save_every",
             "engine.seed", "engine.stop_after_step", "engine.validation_every", "engine.experiment", "model.spk_enc",
             "data.spk_emb", "run_root", "run_label")  # fmt: skip
+GROUPS = ("data", "model", "adapt", "engine")  # whole config groups: they would swap the data or the model
 VALIDATE_EVERY = 500
 MAX_SKIPPED = 0.05  # fraction of the steps the GradScaler may skip (pass/fail, as scripts/m1_smoke.py)
 MIN_AMP_SCALE = 1.0
@@ -93,6 +97,10 @@ QUANTILES = (0.0, 0.1, 0.5, 0.9, 1.0)
 NOTE = (
     "Engineering only; not analysed (A12 e). SPK P0-P5 smoke of {arm} ({steps} steps, scripts/spk_smoke.py) on the E "
     "cache {cache} (manifest sha256 {sha}; provisional: {provisional}; research/35 §7.4)."
+)
+BASELINE_NOTE = (
+    "Engineering only; not analysed (A12 e). P4 step-time baseline (round1_spk, {steps} steps, scripts/spk_smoke.py) "
+    "for the SPK smoke of {arm}, MLflow run {run}."
 )
 
 
@@ -309,8 +317,8 @@ def check(args, code, peak, base_code, base_peak):
 def baseline_method(args) -> str:
     return (
         f"{BASELINE_ARM} seed {args.seed}, {args.baseline_steps} steps, same overrides, run by scripts/spk_smoke.py "
-        "right after the arm in the same process and container (same GPU), untracked; s/step over the second half of "
-        "each run"
+        "right after the arm in the same process and container (same GPU), tracked exactly as the arm (MLflow logging "
+        "every step in both, or in neither); s/step over the second half of each run"
     )
 
 
@@ -321,6 +329,7 @@ def mlflow_record(args, result) -> dict:
 
     info = json.loads((args.out / "run" / "run.json").read_text(encoding="utf-8"))
     run_id = info["mlflow_run_id"]
+    base_id = json.loads((args.out / "baseline_round1_spk" / "run.json").read_text(encoding="utf-8"))["mlflow_run_id"]
     client = MlflowClient(tracking_uri=os.environ.get("MLFLOW_TRACKING_URI") or info["tracking_uri"])
     tags = {
         "ro_tts.engineering_only": "true",
@@ -339,6 +348,13 @@ def mlflow_record(args, result) -> dict:
         "ro_tts.smoke_verdict": result["verdict"],
         "ro_tts.grad_scaler_flag": str(result["grad_scaler_flag"]["flag"]).lower(),
         "ro_tts.p4_baseline": baseline_method(args),
+        "ro_tts.p4_baseline_run": base_id,
+    }
+    base_tags = {
+        "ro_tts.engineering_only": "true",
+        "mlflow.note.content": BASELINE_NOTE.format(steps=args.baseline_steps, arm=args.arm, run=run_id),
+        "ro_tts.pgate": "spk-p0-p5-smoke-p4-baseline",
+        "ro_tts.p4_baseline_of": run_id,
     }
     p4, logged = result["p4"], result.get("spk_logged") or {}
     values = {
@@ -356,7 +372,9 @@ def mlflow_record(args, result) -> dict:
     now = int(__import__("time").time() * 1000)
     metrics = [Metric(k, float(v), now, 0) for k, v in values.items() if v is not None]
     client.log_batch(run_id, metrics=metrics, tags=[RunTag(k, v) for k, v in tags.items()])
+    client.log_batch(base_id, tags=[RunTag(k, v) for k, v in base_tags.items()])
     written = {"run_id": run_id, "tags": sorted(tags), "metrics": sorted(m.key for m in metrics)}
+    written["baseline"] = {"run_id": base_id, "tags": sorted(base_tags)}
     try:
         client.log_text(run_id, json.dumps(result, indent=1), "spk_smoke.json")
         written["artifact"] = "spk_smoke.json"
@@ -383,7 +401,7 @@ def main():
     tracked = UNTRACKED not in overrides
     overrides = [o for o in overrides if o != UNTRACKED]
     keys = {o: o.lstrip("+~").split("=", 1)[0] for o in overrides}
-    reserved = [o for o, k in keys.items() if any(k == r or k.startswith(r + ".") for r in RESERVED)]
+    reserved = [o for o, k in keys.items() if k in GROUPS or any(k == r or k.startswith(r + ".") for r in RESERVED)]
     if reserved:
         sys.exit(
             f"overrides {reserved} would change what the checks assume; use the flags ({UNTRACKED} alone is taken)"
@@ -405,7 +423,7 @@ def main():
     spk_emb = [f"data.spk_emb.cache={args.cache}", f"data.spk_emb.sha256={args.sha256}"]
     code, peak = train(args.arm, args.out / "run", args.steps, args.seed, overrides, tracked, spk_emb)
     base = args.out / "baseline_round1_spk"
-    base_code, base_peak = train(BASELINE_ARM, base, args.baseline_steps, args.seed, overrides, False)
+    base_code, base_peak = train(BASELINE_ARM, base, args.baseline_steps, args.seed, overrides, tracked)
     result = check(args, code, peak, base_code, base_peak)
     result["tracked"] = tracked
     if tracked:

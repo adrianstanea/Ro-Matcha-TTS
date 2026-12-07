@@ -453,7 +453,8 @@ class MatchaRunConfig(_Strict):
         ``*_seed(cfg.seed)``) ignore ``engine.init_seed``, which seeds every other weight. Such a run would mix two
         seeds, so it is refused when ``engine.init_seed`` is set and differs from the run seed. A config-time guard
         only: the derivations, and every run that leaves ``engine.init_seed`` unset (or equal to the seed), are
-        unchanged."""
+        unchanged. Adaptation runs (``engine.init_from``) are refused the same way on purpose, although their weights
+        come from the base checkpoint: the rule is about the config, and no registered run sets ``engine.init_seed``."""
         m, init_seed = self.model, self.engine.init_seed
         if init_seed is None or init_seed == self.seed:
             return
