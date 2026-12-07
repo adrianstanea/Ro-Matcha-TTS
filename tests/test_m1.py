@@ -1274,7 +1274,8 @@ def test_m1_trains_through_the_engine_and_synthesises(m1_exports, arm):
         assert torch.equal(before, torch.get_rng_state())
         assert list(backend.sfm_metadata) == [("rotts-0001", SAMPLING_SEED, alpha)]
         meta = metas[alpha] = backend.sfm_metadata["rotts-0001", SAMPLING_SEED, alpha]
-        assert set(meta) == {"t_hat", "sigma2_hat", "t_tilde", "delta", "alpha"} and meta["alpha"] == alpha
+        assert set(meta) == {"t_hat", "sigma2_hat", "t_tilde", "delta", "noise_coef", "alpha"}
+        assert meta["alpha"] == alpha
         assert all(math.isfinite(v) for v in meta.values())
         want = max(alpha * (math.sqrt(meta["sigma2_hat"]) + (1 - SIGMA_MIN) * meta["t_hat"]), 1.0)
         assert math.isclose(meta["delta"], want, rel_tol=1e-6)
@@ -1401,6 +1402,7 @@ def test_m1_clamped_head_is_seed_independent(m1_exports, tmp_path, monkeypatch):
             for seed in (7, 8):
                 meta = backend.sfm_metadata[item.item_id, seed, 1.0]
                 assert _scaled_sum(meta) > 1 and meta["delta"] > 1, (item.item_id, meta)
+                assert meta["noise_coef"] == coef  # research/35 §5.3 (d): the record carries the coefficient
             assert 0 <= coef < 1e-3, coefs
             if coef == 0:
                 exact += 1

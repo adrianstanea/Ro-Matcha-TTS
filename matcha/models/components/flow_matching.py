@@ -219,7 +219,8 @@ class BASECFM(torch.nn.Module, ABC):
         x0: the noise already scaled by the temperature, xp's shape. Delta = max(alpha (sqrt(sigma2_hat) + (1 -
         sigma_min) t_hat), 1); t_hat, X_h <- alpha x / Delta; sigma2_hat <- alpha^2 sigma2_hat / Delta^2; the start
         X_t~ = sqrt(max((1 - (1 - sigma_min) t~)^2 - sigma2~, 0)) x0 + X_h~. Returns (X_t~, t~, info) with t~ (B, 1, 1)
-        and info's per-item (B,) tensors ``t_hat``, ``sigma2_hat``, ``t_tilde``, ``delta``."""
+        and info's per-item (B,) tensors ``t_hat``, ``sigma2_hat``, ``t_tilde``, ``delta`` and ``noise_coef`` (the
+        start's noise coefficient)."""
         alpha = check_sfm_alpha(alpha)
         sigma_p = torch.exp(logsigma_p)
         info = {"t_hat": tp.reshape(-1), "sigma2_hat": sigma_p.reshape(-1)}
@@ -227,8 +228,11 @@ class BASECFM(torch.nn.Module, ABC):
         tp = alpha * tp / delta
         sigma_p = alpha**2 * sigma_p / delta**2
         xp = alpha * xp / delta
-        xp = torch.sqrt(torch.clamp((1 - (1 - self.sigma_min) * tp) ** 2 - sigma_p, min=0.0)) * x0 + xp
+        coef = torch.sqrt(torch.clamp((1 - (1 - self.sigma_min) * tp) ** 2 - sigma_p, min=0.0))
+        xp = coef * x0 + xp
+        # noise_coef: 0 under the clamp in exact arithmetic, a rounding residue in fp32 (research/35 §5.3 (d))
         info |= {"t_tilde": tp.reshape(-1), "delta": delta.reshape(-1)}
+        info["noise_coef"] = coef.reshape(-1)
         return xp, tp, info
 
     def solve_euler_sfm(self, x, t_start, n_timesteps, mask, spks=None, cond=None):
@@ -250,7 +254,7 @@ class BASECFM(torch.nn.Module, ABC):
         """M1 synthesis: ``sfm_start`` then ``solve_euler_sfm``. The noise ``x0`` is drawn from ``generator`` on the
         CPU in float32 (xp's shape, the ``item_seed`` stream), moved to xp's device and dtype and scaled by
         ``temperature``; the global RNG is never used. Returns (mel (B, n_feats, T_mel), info) with the per-item
-        ``t_hat``, ``sigma2_hat``, ``t_tilde``, ``delta`` (B,) of ``sfm_start``."""
+        ``t_hat``, ``sigma2_hat``, ``t_tilde``, ``delta``, ``noise_coef`` (B,) of ``sfm_start``."""
         if not isinstance(generator, torch.Generator):
             raise TypeError("M1 synthesis draws its noise from a torch.Generator (item_seed); got none")
         noise = torch.randn(xp.shape, generator=generator, dtype=torch.float32, device="cpu")

@@ -50,7 +50,8 @@
   ``x0`` is the ``item_seed`` stream. ``alpha`` (finite, >= 1) is the inference pin and is required, with no default
   (THESIS ruling, research/35 §5.2): ``SamplingSpec.alpha`` when ``ro_tts_infer`` carries one (interface gap: it
   doesn't yet; its owner adds it), else ``MatchaBackend(sfm_alpha=...)``; neither is refused at synthesis, both given
-  and different too. Each item's t_hat, sigma2_hat, t~, Delta and alpha go into
+  and different too. Each item's t_hat, sigma2_hat, t~, Delta, the start's noise coefficient (``noise_coef``: 0
+  under the clamp in exact arithmetic, an fp32 rounding residue in practice; research/35 §5.3 (d)) and alpha go into
   ``sfm_metadata[(item_id, seed, alpha)]``, cleared at every ``load`` (interface gap: ``SynthOutput`` has no metadata
   field). M1-abl (mode ``abl``) samples as R1-spk with mu := X_h and
   refuses any alpha. Every other export's call is unchanged;
@@ -333,7 +334,7 @@ class MatchaBackend:
             stress=s, generator=generator, alpha=alpha, **words,
         )  # fmt: skip
         if "sfm" in out:  # M1: the per-item SFM values, for the alpha record and the evaluation (brief §3.6)
-            keys = ("t_hat", "sigma2_hat", "t_tilde", "delta")
+            keys = ("t_hat", "sigma2_hat", "t_tilde", "delta", "noise_coef")
             values = torch.stack([out["sfm"][k][0] for k in keys]).tolist()  # one device sync
             self.sfm_metadata[(item.item_id, sampling.seed, alpha)] = dict(zip(keys, values, strict=True)) | {
                 "alpha": alpha
