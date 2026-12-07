@@ -1,0 +1,27 @@
+# @package _global_
+# M1 (research/35 §5; docs/collab/contract/M1-brief.md, signed by THESIS): R1-spk (experiment=round1_spk, unchanged)
+# with shallow flow matching (Yang et al., "Shallow Flow Matching for Coarse-to-Fine Text-to-Speech Synthesis",
+# arXiv:2505.12226; ydqmkkx/ShallowFlowMatching-TTS 4b8b06d, no licence: research use only). The last encoder layer runs
+# at frame rate after the alignment; MAS, the prior and the duration predictor's detached input move to the 5-layer
+# output; proj_mu gives the coarse mel X_g (coarse_loss) and the head proj_sfm gives X_h, t_hat and log sigma2_hat
+# (mu_loss, t_loss, sigma_loss); the decoder learns the flow from SFM's intermediate state at t_h (sfm_loss), with zeros
+# in its mu slot. All losses weight 1. The heads' inits come from m1_init_seed(seed) inside fork_rng, so every other
+# weight starts as R1-spk's at the same seed (gate D0b). Inference: NFE 10, temperature 0.667, alpha from the frozen
+# inference config (brief §3.5).
+#   python -m matcha.train_engine experiment=round3_m1 seed=<s>
+defaults:
+  - round1_spk
+  - _self_
+
+arm: round3_m1
+round: round3
+tags: ["swara1", "round3", "m1", "spk"]
+run_name: round3-m1
+model:
+  sfm:
+    mode: sfm # sfm (this arm) | abl (round3_m1_abl); any other value is refused
+    smoothing_layers: 1 # upstream: the final encoder layer at frame rate; the only value implemented
+    head_filter_channels: ${model.encoder.encoder_params.filter_channels_dp} # 256
+    head_kernel_size: 3
+    head_p_dropout: ${model.encoder.encoder_params.p_dropout} # 0.1
+    # no seed key: the adapter adds seed = m1_init_seed(run seed); sigma_min stays model.cfm.sigma_min (1e-4)

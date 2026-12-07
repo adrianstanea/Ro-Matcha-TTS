@@ -37,6 +37,7 @@ def get_exportable_module(matcha, vocoder, n_timesteps):
     Return an appropriate `LighteningModule` and output-node names
     based on whether the vocoder is embedded in  the final graph
     """
+    matcha.refuse_m1("matcha.onnx.export.get_exportable_module")
 
     def onnx_forward_func(x, x_lengths, scales, spks=None):
         """

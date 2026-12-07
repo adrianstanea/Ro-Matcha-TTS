@@ -17,6 +17,17 @@ log = utils.get_pylogger(__name__)
 
 
 class BaseLightningClass(LightningModule, ABC):
+    def refuse_m1(self, caller: str) -> None:
+        """M1 (an SFM model, ``self.sfm == "sfm"``) synthesises only with a per-item generator and an explicit alpha,
+        which the legacy entry points (the CLI, the Gradio app, the ONNX export, the Lightning validation plot) never
+        pass: they call this first and get a clear error instead of a failure inside ``synthesise``. Use
+        ``matcha.backend.MatchaBackend`` for M1. Every other model, M1-abl included, passes."""
+        if getattr(self, "sfm", None) == "sfm":
+            raise ValueError(
+                f"{caller}: an M1 (SFM) model synthesises only with a per-item generator and an explicit alpha, which "
+                "this entry point does not pass; use matcha.backend.MatchaBackend"
+            )
+
     def update_data_statistics(self, data_statistics):
         if data_statistics is None:
             data_statistics = {
@@ -53,23 +64,23 @@ class BaseLightningClass(LightningModule, ABC):
 
         return {"optimizer": optimizer}
 
-    def get_losses(self, batch):
-        x, x_lengths = batch["x"], batch["x_lengths"]
-        y, y_lengths = batch["y"], batch["y_lengths"]
-        spks = batch["spks"]
-
-        dur_loss, prior_loss, diff_loss, *_ = self(
-            x=x,
-            x_lengths=x_lengths,
-            y=y,
-            y_lengths=y_lengths,
-            spks=spks,
+    def _forward_batch(self, batch):
+        """The model's forward on a training batch: its whole return tuple (the losses first)."""
+        return self(
+            x=batch["x"],
+            x_lengths=batch["x_lengths"],
+            y=batch["y"],
+            y_lengths=batch["y_lengths"],
+            spks=batch["spks"],
             out_size=self.out_size,
             durations=batch["durations"],
             stress=batch.get("stress"),
             word_feats=batch.get("word_feats"),
             word_idx=batch.get("word_idx"),
         )
+
+    def get_losses(self, batch):
+        dur_loss, prior_loss, diff_loss, *_ = self._forward_batch(batch)
         return {
             "dur_loss": dur_loss,
             "prior_loss": prior_loss,
@@ -169,6 +180,7 @@ class BaseLightningClass(LightningModule, ABC):
         return total_loss
 
     def on_validation_end(self) -> None:
+        self.refuse_m1("BaseLightningClass.on_validation_end")
         if self.trainer.is_global_zero:
             one_batch = next(iter(self.trainer.val_dataloaders))
             if self.current_epoch == 0:

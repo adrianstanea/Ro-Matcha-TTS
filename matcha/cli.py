@@ -314,6 +314,7 @@ def batched_collate_fn(batch):
 
 
 def batched_synthesis(args, device, model, vocoder, denoiser, texts, spk):
+    model.refuse_m1("matcha.cli.batched_synthesis")
     total_rtf = []
     total_rtf_w = []
     processed_text = [process_text(i, text, "cpu") for i, text in enumerate(texts)]
@@ -357,6 +358,7 @@ def batched_synthesis(args, device, model, vocoder, denoiser, texts, spk):
 
 
 def unbatched_synthesis(args, device, model, vocoder, denoiser, texts, spk):
+    model.refuse_m1("matcha.cli.unbatched_synthesis")
     total_rtf = []
     total_rtf_w = []
     for i, text in enumerate(texts):

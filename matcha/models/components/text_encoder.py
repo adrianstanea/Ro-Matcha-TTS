@@ -1,4 +1,4 @@
-""" from https://github.com/jaywalnut310/glow-tts """
+"""from https://github.com/jaywalnut310/glow-tts"""
 
 import math
 
@@ -85,14 +85,18 @@ def dp_stress_embedding(n, dim, seed):
 
 
 class DurationPredictor(nn.Module):
-    def __init__(self, in_channels, filter_channels, kernel_size, p_dropout, extra_channels=0):
+    def __init__(self, in_channels, filter_channels, kernel_size, p_dropout, extra_channels=0, out_channels=1):
         """``extra_channels`` (S5, research/35 §2): the first layer takes that many more input channels (the
         stress embedding), concatenated after ``in_channels``. The layer is built exactly as without them (same
         shape, same random draws); the weights of the extra channels are ``conv_1_extra``, (filter_channels,
         extra_channels, kernel_size), zero and bias-free, created with ``torch.zeros`` (no random numbers). The
         convolution is linear in its input channels, so ``conv_1(x) + conv1d(e, conv_1_extra)`` is the widened
         layer applied to ``cat([x, e])``; with zero extra weights the second term is exactly 0 and the output is
-        bitwise the output without them. 0 (every other arm) creates nothing."""
+        bitwise the output without them. 0 (every other arm) creates nothing.
+
+        ``out_channels`` (M1, docs/collab/contract/M1-brief.md §3.2): the width of the final 1x1 projection, as
+        upstream SFM's ``output_channels`` (ydqmkkx/ShallowFlowMatching-TTS 4b8b06d, text_encoder.py:72-83). The
+        SFM head ``proj_sfm`` uses ``n_feats + 2``; 1 (the default, every duration predictor) is unchanged."""
         super().__init__()
         self.in_channels = in_channels
         self.filter_channels = filter_channels
@@ -103,7 +107,7 @@ class DurationPredictor(nn.Module):
         self.norm_1 = LayerNorm(filter_channels)
         self.conv_2 = torch.nn.Conv1d(filter_channels, filter_channels, kernel_size, padding=kernel_size // 2)
         self.norm_2 = LayerNorm(filter_channels)
-        self.proj = torch.nn.Conv1d(filter_channels, 1, 1)
+        self.proj = torch.nn.Conv1d(filter_channels, out_channels, 1)
         self.extra_channels = extra_channels
         if extra_channels > 0:
             self.conv_1_extra = torch.nn.Parameter(torch.zeros(filter_channels, extra_channels, kernel_size))
@@ -128,6 +132,23 @@ class DurationPredictor(nn.Module):
         x = self.drop(x)
         x = self.proj(x * x_mask)
         return x * x_mask
+
+
+def build_sfm_heads(seed, hidden, n_feats, filter_channels, kernel_size, p_dropout):
+    """M1 (docs/collab/contract/M1-brief.md §3.2 item 2): SFM's coarse projection ``proj_mu`` (Conv1d hidden ->
+    n_feats, k1) and its head ``proj_sfm`` (``DurationPredictor(hidden, filter_channels, kernel_size, p_dropout,
+    out_channels=n_feats + 2)``), in upstream's order (text_encoder.py:385-392 at 4b8b06d), with PyTorch's stock
+    default inits drawn from the global CPU generator seeded with ``seed`` (``matcha.adapter.m1_init_seed``) inside
+    ``torch.random.fork_rng``: the global RNG streams are left exactly as they were, so every other module of the model
+    initialises as without them (gate D0b). Only the CPU default generator is seeded, never ``torch.manual_seed``,
+    which would also reseed the CUDA generators that ``fork_rng(devices=[])`` doesn't restore (the D1 head's rule)."""
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError(f"the M1 heads' init seed must be a non-negative int, got {seed!r}")
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(seed)
+        proj_mu = torch.nn.Conv1d(hidden, n_feats, 1)
+        proj_sfm = DurationPredictor(hidden, filter_channels, kernel_size, p_dropout, out_channels=n_feats + 2)
+    return proj_mu, proj_sfm
 
 
 class RotaryPositionalEmbeddings(nn.Module):
@@ -353,9 +374,13 @@ class Encoder(nn.Module):
             )
             self.norm_layers_2.append(LayerNorm(hidden_channels))
 
-    def forward(self, x, x_mask):
+    def forward(self, x, x_mask, layers=None):
+        """``layers`` (M1, docs/collab/contract/M1-brief.md §3.2): the indices of the layers to run, in order; None
+        (the default, every caller but M1) runs all ``n_layers``. M1 runs ``range(n_layers - 1)`` at phone rate and
+        ``range(n_layers - 1, n_layers)`` at frame rate, as upstream SFM's ``forward`` / ``forward_smooth``
+        (text_encoder.py:315-339 at 4b8b06d)."""
         attn_mask = x_mask.unsqueeze(2) * x_mask.unsqueeze(-1)
-        for i in range(self.n_layers):
+        for i in range(self.n_layers) if layers is None else layers:
             x = x * x_mask
             y = self.attn_layers[i](x, x, attn_mask)
             y = self.drop(y)
@@ -444,10 +469,50 @@ class TextEncoder(nn.Module):
         # detached input. Both start at zero, created with torch.zeros so no random numbers are drawn and every
         # other module gets the same initial weights as the arm without features. word_dim = 0 creates nothing.
         self.word_dim, self.word_dropout = word_dim, word_dropout
+        # M1 (SFM): the frame-rate layers and the two heads, added by MatchaTTS after every other module
+        # (add_sfm_heads); 0 and None (every other arm) change nothing
+        self.smoothing_layers = 0
+        self.proj_mu = self.proj_sfm = None
         if word_dim > 0:
             hidden = self.n_channels + (spk_emb_dim if n_spks > 1 else 0)
             self.word_proj_mu = torch.nn.Parameter(torch.zeros(hidden, word_dim))
             self.word_proj_dp = torch.nn.Parameter(torch.zeros(hidden, word_dim))
+
+    def add_sfm_heads(self, seed, filter_channels, kernel_size, p_dropout, smoothing_layers=1):
+        """M1 (docs/collab/contract/M1-brief.md §3.2): from now on the last ``smoothing_layers`` encoder layers run at
+        frame rate (``forward_smooth``), and ``proj_mu``/``proj_sfm`` are built from ``seed`` (``build_sfm_heads``).
+        MatchaTTS calls this last, after the decoder, so no existing module's init draws move. Only one smoothing layer
+        is implemented (upstream's)."""
+        if smoothing_layers != 1:
+            raise ValueError(f"M1: one smoothing layer (upstream SFM) is implemented, got {smoothing_layers}")
+        if self.encoder.n_layers < 1:
+            raise ValueError(f"M1: the smoothing layer is the encoder's last; the encoder has {self.encoder.n_layers}")
+        if self.stress_emb is not None or self.dp_stress_emb is not None or self.word_dim > 0:
+            raise ValueError("M1 (SFM) is built on R1-spk only: no stress ids, no dp_stress, no word features")
+        self.proj_mu, self.proj_sfm = build_sfm_heads(
+            seed, self.proj_w.in_channels, self.n_feats, filter_channels, kernel_size, p_dropout
+        )
+        self.smoothing_layers = smoothing_layers
+
+    def forward_smooth(self, h, y_mask):
+        """M1: upstream SFM's ``TextEncoder.forward_smooth`` (text_encoder.py:418-430 at 4b8b06d), op for op.
+
+        h: the phone-rate encoder output upsampled by the alignment, (B, hidden, T_mel); y_mask: (B, 1, T_mel).
+        Returns (X_g, X_h, t_hat, log_sigma2_hat): the coarse mel ``proj_mu(h6) * y_mask`` (B, n_feats, T_mel); the
+        head's mel rows (B, n_feats, T_mel), rows 2.. of ``proj_sfm``; the frame mean of the sigmoid of its row 0 and
+        the frame mean of its row 1, each (B, 1, 1). The two frame means are an fp32 island (autocast off, ``.float()``;
+        brief §3.3); in fp32 the ops and values are upstream's."""
+        n = self.encoder.n_layers
+        h = self.encoder(h, y_mask, layers=range(n - self.smoothing_layers, n))
+        x_g = self.proj_mu(h) * y_mask
+        head = self.proj_sfm(h, y_mask)
+        xp = head[:, 2:, :]
+        with torch.autocast(device_type=head.device.type, enabled=False):
+            m = y_mask.float()
+            tp = torch.sigmoid(head[:, :1, :].float()) * m
+            tp = torch.sum(tp, dim=-1, keepdim=True) / torch.sum(m, dim=-1, keepdim=True)
+            logsigma_p = torch.sum(head[:, 1:2, :].float(), dim=-1, keepdim=True) / torch.sum(m, dim=-1, keepdim=True)
+        return x_g, xp, tp, logsigma_p
 
     def _word_context(self, word_feats, word_idx, x):
         """c = dropout(gather(word_feats, word_idx)), (B, word_dim, T_text), in the projections' dtype.
@@ -508,6 +573,9 @@ class TextEncoder(nn.Module):
                 shape: (batch_size, 1, max_text_length)
             x_mask (torch.Tensor): mask for the text input
                 shape: (batch_size, 1, max_text_length)
+            h (torch.Tensor): M1 only (``smoothing_layers`` > 0), a fourth output: the phone-rate encoder output that
+                ``mu`` (``proj_m``, the alignment projection) and the detached duration input come from
+                shape: (batch_size, n_channels (+ spk_emb_dim), max_text_length)
         """
         if self.word_dim == 0 and (word_feats is not None or word_idx is not None):
             raise ValueError("this encoder has no word features (word_dim=0); got word_feats/word_idx")
@@ -528,7 +596,10 @@ class TextEncoder(nn.Module):
         x = self.prenet(x, x_mask)
         if self.n_spks > 1:
             x = torch.cat([x, spks.unsqueeze(-1).repeat(1, 1, x.shape[-1])], dim=1)
-        x = self.encoder(x, x_mask)
+        if self.smoothing_layers == 0:
+            x = self.encoder(x, x_mask)
+        else:  # M1: the phone-rate layers only; the rest run at frame rate in forward_smooth
+            x = self.encoder(x, x_mask, layers=range(self.encoder.n_layers - self.smoothing_layers))
         c = None
         if self.word_dim > 0:
             c = self._word_context(word_feats, word_idx, x)
@@ -544,4 +615,6 @@ class TextEncoder(nn.Module):
             return mu, x_dp if emb is None else torch.cat([x_dp, emb], dim=1), x_mask
         logw = self.proj_w(x_dp, x_mask) if emb is None else self.proj_w(x_dp, x_mask, emb)
 
+        if self.smoothing_layers > 0:  # M1: also the phone-rate hidden state (B, hidden, T_text), for forward_smooth
+            return mu, logw, x_mask, x
         return mu, logw, x_mask

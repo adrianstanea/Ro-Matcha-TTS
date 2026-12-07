@@ -9,7 +9,7 @@ annotations at class creation.
 
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_serializer, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationInfo, model_serializer, model_validator
 
 from ro_tts_data.mel_contract import CONTRACT_V1
 from ro_tts_frontend.s2_labels import A4_RULE
@@ -27,12 +27,17 @@ COMPILE_TARGETS = ("encoder", "decoder.estimator")
 # Arms that condition on speaker ids (n_spks > 1): R1-spk, ADR 0019 D2, research/collab/orch-a/10; h31_b1 = R1-spk +
 # word features (research/26 A7); round2_s2 = R1-spk + factorised stress ids (research/26 §3.1, H2.1's treatment);
 # round2_s5 = R1-spk + stress ids into the duration predictor only (research/35 §2); round3_d1 = R1-spk + the OT-CFM
-# duration predictor, round3_d1_s5 = round2_s5 + the same (research/35 §4).
-SPEAKER_ARMS = frozenset({"round1_spk", "h31_b1", "round2_s2", "round2_s5", "round3_d1", "round3_d1_s5"})
+# duration predictor, round3_d1_s5 = round2_s5 + the same (research/35 §4); round3_m1 = R1-spk + shallow flow
+# matching, round3_m1_abl = its ablated control (research/35 §5, docs/collab/contract/M1-brief.md).
+SPEAKER_ARMS = frozenset(
+    {"round1_spk", "h31_b1", "round2_s2", "round2_s5", "round3_d1", "round3_d1_s5", "round3_m1", "round3_m1_abl"}
+)
 # S5: the arms with model.dp_stress (and only they)
 DP_STRESS_ARMS = frozenset({"round2_s5", "round3_d1_s5"})
 # D1: the arms with model.duration_predictor (and only they)
 D1_ARMS = frozenset({"round3_d1", "round3_d1_s5"})
+# M1: the arms with model.sfm (and only they), with the mode each must set
+M1_ARMS = {"round3_m1": "sfm", "round3_m1_abl": "abl"}
 # H3.1 layer specs, pre-registered (research/26 A7(b), research/32 §8): the last four layers of the frozen
 # Romanian BERT (the primary) or layers 5-8 (the selection candidate, validation only).
 LAYER_SPECS = ([9, 10, 11, 12], [5, 6, 7, 8])
@@ -225,9 +230,9 @@ class DPStressModel(_Strict):
     dim: PosInt
 
 
-def _odd(value: int) -> int:
-    if value % 2 != 1:
-        raise ValueError(f"kernel_size must be odd (a same-length convolution), got {value}")
+def _odd(value: int, info: ValidationInfo) -> int:
+    if value % 2 != 1:  # D1 kernel_size, M1 head_kernel_size: the message names the field
+        raise ValueError(f"{info.field_name} must be odd (a same-length convolution), got {value}")
     return value
 
 
@@ -254,6 +259,23 @@ class DurationFMModel(_Strict):
     temperature: Annotated[float, Field(gt=0)]
 
 
+class SFMModel(_Strict):
+    """``model.sfm`` (M1, research/35 §5; docs/collab/contract/M1-brief.md §4, signed by THESIS): shallow flow
+    matching after Yang et al., arXiv:2505.12226 (ydqmkkx/ShallowFlowMatching-TTS 4b8b06d). ``mode`` ``sfm`` is M1
+    (round3_m1), ``abl`` its ablated control M1-abl (round3_m1_abl: the same modules, the head's X_h as the CFM
+    condition, no SFM losses, no alpha). The last ``smoothing_layers`` encoder layers run at frame rate (upstream: 1,
+    the only value implemented); the head ``proj_sfm`` is a ``DurationPredictor(hidden, head_filter_channels,
+    head_kernel_size, head_p_dropout, out_channels=n_feats + 2)``. Its inits, and ``proj_mu``'s, come from a seed
+    derived from the run seed (``matcha.adapter.m1_init_seed``), which the adapter adds: the config has no seed key.
+    sigma_min is ``model.cfm.sigma_min``."""
+
+    mode: Literal["sfm", "abl"]
+    smoothing_layers: Literal[1]
+    head_filter_channels: Annotated[int, Field(ge=4, strict=True)]
+    head_kernel_size: Annotated[int, Field(ge=1, strict=True), AfterValidator(_odd)]
+    head_p_dropout: Annotated[float, Field(ge=0, lt=1)]
+
+
 class ModelConfig(_Strict):
     """``matcha.models.matcha_tts.MatchaTTS`` arguments. No ``scheduler`` key: the engine path has none."""
 
@@ -276,12 +298,14 @@ class ModelConfig(_Strict):
     word_features: WordFeaturesModel = WordFeaturesModel()
     dp_stress: DPStressModel | None = Field(None, description="S5: stress ids into the duration predictor only")
     duration_predictor: DurationFMModel | None = Field(None, description="D1: the OT-CFM duration predictor")
+    sfm: SFMModel | None = Field(None, description="M1: shallow flow matching (sfm) or its ablated control (abl)")
 
     @model_serializer(mode="wrap")
     def _omit_dim_0_word_features(self, handler):
         """No ``word_features`` key at ``dim: 0``: the model is built without it (no parameters), and every other
         arm's resolved config, run identity and export config stay what they were before H3.1. Likewise no
-        ``dp_stress`` key while unset (S5), and no ``duration_predictor`` key while unset (D1)."""
+        ``dp_stress`` key while unset (S5), no ``duration_predictor`` key while unset (D1), and no ``sfm`` key while
+        unset (M1)."""
         data = handler(self)
         if self.word_features.dim == 0:
             data.pop("word_features", None)
@@ -289,6 +313,8 @@ class ModelConfig(_Strict):
             data.pop("dp_stress", None)
         if self.duration_predictor is None:
             data.pop("duration_predictor", None)
+        if self.sfm is None:
+            data.pop("sfm", None)
         return data
 
     @property
@@ -347,6 +373,7 @@ class MatchaRunConfig(_Strict):
         if (m.duration_predictor is not None) != (self.arm in D1_ARMS):
             need = "needs" if self.arm in D1_ARMS else "takes no"
             raise ValueError(f"arm {self.arm} {need} model.duration_predictor (D1: the OT-CFM duration predictor)")
+        self._check_sfm()
         if m.needs_stress_ids != (d.stress_mode == "factorised"):
             raise ValueError(
                 f"model.n_stress={m.n_stress}, model.dp_stress={m.dp_stress} doesn't match data.stress_mode="
@@ -373,6 +400,27 @@ class MatchaRunConfig(_Strict):
             raise ValueError("adaptation runs (adapt=...) need engine.init_from, and it needs an adapt config")
         self._check_stress_labels()
         return self
+
+    def _check_sfm(self) -> None:
+        """M1 (brief §3.3 and §4): ``model.sfm`` exactly on the M1 arms, with the arm's mode; refused together with
+        S5's ``dp_stress``, S2's ``n_stress``, H3.1's word features (M1 x H3.1 is out of scope) and an ``out_size``
+        crop (upstream SFM trains on full utterances)."""
+        m, mode = self.model, M1_ARMS.get(self.arm)
+        if (m.sfm is None) != (mode is None):
+            need = "needs" if mode is not None else "takes no"
+            raise ValueError(f"arm {self.arm} {need} model.sfm (M1: shallow flow matching)")
+        if m.sfm is None:
+            return
+        if m.sfm.mode != mode:
+            raise ValueError(f"arm {self.arm} needs model.sfm.mode={mode}, got {m.sfm.mode}")
+        refused = {
+            "model.dp_stress (S5)": m.dp_stress is not None,
+            "model.n_stress > 0 (S2)": m.n_stress > 0,
+            "model.word_features.dim > 0 (H3.1)": m.word_features.dim > 0,
+            "model.out_size (a crop)": m.out_size is not None,
+        }
+        if any(refused.values()):
+            raise ValueError(f"model.sfm (M1) refuses {', '.join(k for k, v in refused.items() if v)}")
 
     def _check_stress_labels(self) -> None:
         """A4 and A15: a model that takes stress ids (S2's embedding, S5's duration predictor:
