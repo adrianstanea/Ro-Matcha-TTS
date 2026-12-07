@@ -72,6 +72,8 @@ class MatchaTTS(BaseLightningClass):  # 🍵
         sfm=None,
     ):
         super().__init__()
+        if duration_predictor is not None and sfm is not None:  # the D1 x M1 merge: two arms, never one model
+            raise ValueError("D1 (duration_predictor) and M1 (sfm) are separate arms: a model takes one, not both")
 
         self.save_hyperparameters(logger=False)
         # H3.1 B1: ``word_features`` is ``model.word_features`` (matcha.engine_config.WordFeaturesModel); None or
