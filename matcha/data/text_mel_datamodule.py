@@ -1,4 +1,3 @@
-import json
 import random
 from pathlib import Path
 from typing import Any
@@ -14,6 +13,7 @@ from matcha.text import text_to_sequence
 from matcha.utils.audio import mel_spectrogram
 from matcha.utils.model import fix_len_compatibility, normalize
 from matcha.utils.utils import intersperse
+from ro_tts_data.contracts import read_manifest_rows
 
 
 def parse_filelist(filelist_path, split_char="|"):
@@ -229,8 +229,11 @@ class TextMelDataset(torch.utils.data.Dataset):
         if self.manifest:
             if (n_spks > 1) != (speaker_ids is not None):
                 raise ValueError(f"manifest datasets need speaker ids exactly when n_spks > 1 (n_spks={n_spks})")
-            with open(filelist_path, encoding="utf-8") as fh:
-                self.filepaths_and_text = [json.loads(line) for line in fh if line.strip()]
+            # A6: rows validated by the shared manifest contract (a bad row is refused, naming <path>:<line>);
+            # exclude_unset keeps each dict key-identical to the JSON line (optional keys left out stay out).
+            self.filepaths_and_text = [
+                r.model_dump(exclude_unset=True) for r in read_manifest_rows(Path(filelist_path))
+            ]
             self.stress_mode = stress_mode or "none"
             if speaker_ids is not None:
                 unknown = {row["speaker"] for row in self.filepaths_and_text} - speaker_ids.keys()
@@ -265,8 +268,9 @@ class TextMelDataset(torch.utils.data.Dataset):
             self.data_parameters = data_parameters
         else:
             self.data_parameters = {"mel_mean": 0, "mel_std": 1}
-        random.seed(seed)
-        random.shuffle(self.filepaths_and_text)
+        # A6: a private generator per dataset, still keyed on data.seed: the same permutation as
+        # random.seed(seed); random.shuffle(...), without reseeding the global RNG.
+        random.Random(seed).shuffle(self.filepaths_and_text)
 
     def get_datapoint(self, filepath_and_text):
         if self.manifest:
