@@ -156,7 +156,7 @@ class MatchaAdapter(TrainAdapter):
                 val_dataset,
                 batch_size=cfg.data.batch_size,
                 shuffle=False,
-                drop_last=True,
+                drop_last=False,  # A7 (f): every val item counts (per-item mean in validate)
                 num_workers=0,
                 collate_fn=collate_fn,
             )
@@ -345,11 +345,15 @@ class MatchaAdapter(TrainAdapter):
         torch.manual_seed(self.cfg.seed)
         device = next(model.parameters()).device
         sums: dict[str, Any] = {}
+        items = 0
         # No compilation here: the engine runs this hook with torch._dynamo disabled (Engine._validate).
         for batch in self.val_loader:
+            b = len(batch["x"])
             losses = model.get_losses(send_to_device(batch, device))
             losses["loss"] = sum(losses.values())
             for k, v in losses.items():
-                sums[k] = sums.get(k, 0) + v.detach()  # stays on the device: no sync per batch
-        n = len(self.val_loader)
-        return {k: float(v) / n for k, v in sums.items()} if n else None
+                # A7 (f): weighted by the batch's item count, so a short last batch counts per item. With full
+                # batches of a power-of-two size (every configured run: 64 val rows) this is bitwise the old mean.
+                sums[k] = sums.get(k, 0) + v.detach() * b  # stays on the device: no sync per batch
+            items += b
+        return {k: float(v) / items for k, v in sums.items()} if items else None
